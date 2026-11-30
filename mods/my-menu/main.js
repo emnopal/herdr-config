@@ -60,9 +60,12 @@ function items(p, git) {
         // my-tabs checks it: the last tab of a worktree space removes the worktree instead.
         ["Close", `my-tabs.close-tab:${tg.id}`, {}],
       ];
-    case "space":
+    case "space": {
+      const space = spaces().find((s) => s.id === tg.id);
+      const folder = space && place(space);
       return [
         ["Rename", "space.rename", { id: tg.id }],
+        ...(folder ? [["Copy project path", "copy-path", { path: folder }]] : []),
         ...(git ? [["Project settings…", "project-settings", { space: tg.id }]] : []),
         ...(git ? [["New worktree", "worktree", { space: tg.id, action: "new" }], ["Open worktree", "worktree", { space: tg.id, action: "open" }]] : []),
         // hibernate mod: stop a space's programs (on this computer or another machine), or start them again.
@@ -74,6 +77,7 @@ function items(p, git) {
         // A worktree space closes by removing its worktree (the dialog checks for unsaved work first).
         git === "linked" ? ["Close & remove worktree", "worktree", { space: tg.id, action: "remove" }] : ["Close", "space.close", { id: tg.id }],
       ];
+    }
     default:
       return [
         // At home, not in the focused (maybe worktree) folder: a second space there shares its removal.
@@ -91,6 +95,7 @@ const closes = (it) => it[0].startsWith("Close");
 
 function menuIcon(it) {
   const command = it[1];
+  if (command === "copy-path") return "mods/workspace-chrome/files.svg";
   if (command === "hibernate") return `mods/hibernate/${it[2].action === "wake" ? "sun" : "moon"}.svg`;
   const name = closes(it) ? "x" : command.endsWith(".rename") ? "square-pen" : command.endsWith(".new") ? "plus" : command === "worktree" ? "git-branch" : command === "move-folder" ? "folder" : command === "note" ? "file-text" : command === "app.help" ? "terminal" : command === "app.theme" || command === "project-settings" ? "settings" : command === "pane.split" ? "panel-right" : command === "pane.zoom" ? "square" : "terminal";
   return `mods/workspace-chrome/${name}.svg`;
@@ -124,6 +129,7 @@ export default class Menu extends View {
     const it = items(props(), this.git)[i];
     if (!it) return;
     closeOverlay(props()?.overlay);
+    if (it[1] === "copy-path") { cx.write_to_clipboard(it[2].path); return; }
     // Remove uses my-worktree's restyled confirm.
     if (it[1] === "project-settings") openOverlay({ mod: "project-settings", kind: "dialog", width: 660, height: 700, props: it[2] });
     else if (it[1] === "worktree" && it[2].action === "remove") openOverlay({ mod: "my-worktree", kind: "dialog", width: 460, height: 350, props: it[2] });
