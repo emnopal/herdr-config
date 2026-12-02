@@ -795,6 +795,9 @@ export const viewerMethods = {
       .id("viewer-actions")
       .gap(6)
       .items_center()
+      .when(Boolean(file), (el) => el.child(TextButton({
+        id: "viewer-edit", label: "Edit", onClick: (cx) => this.editFile(file, cx),
+      })))
       .when(markdown, (el) =>
         el.child(
           h_flex()

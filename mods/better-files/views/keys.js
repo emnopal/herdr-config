@@ -31,10 +31,10 @@ export const keyMethods = {
     cx.notify();
   },
 
-  // What a click on the row does: a file opens in the shared tab, a folder opens or closes,
+  // What a click on the row does: a file opens, a folder opens or closes,
   // and a matching folder opens in the tree.
   activateRow(row, cx) {
-    if (!row.dir) this.openFile(this.fileOf(row.relative), cx);
+    if (!row.dir) this.openFromTree(this.fileOf(row.relative), cx);
     else if (this.filterText()) this.revealFolder(row.relative, cx);
     else this.toggleFolder(row.relative, cx);
   },

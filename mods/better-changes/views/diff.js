@@ -418,14 +418,22 @@ export const diffMethods = {
 
   // Side by side moves both columns with one offset, keeping the line numbers still.
   scrollsTogether(list) {
-    return list.on_scroll_wheel((e, cx) => {
-      const delta = e.delta.x || (e.modifiers?.shift ? e.delta.y : 0);
-      if (!delta) return;
-      const furthest = Math.max(0, (this.width || 300) - 160);
-      this.splitOffset = Math.max(0, Math.min(furthest, this.splitOffset - delta));
-      cx.stop_propagation();
-      cx.notify();
-    });
+    return div()
+      .id("split-diff-x")
+      .size_full()
+      .on_scroll_wheel((e, cx) => {
+        const delta = e.delta.x || (e.modifiers?.shift ? e.delta.y : 0);
+        if (!delta) return;
+        const gutter = codeSize() * 4.5 + 13;
+        const viewport = e.bounds ? Math.max(0, e.bounds.width / 2 - gutter) : 160;
+        const furthest = Math.max(0, (this.width || 300) - viewport);
+        const offset = Math.max(0, Math.min(furthest, this.splitOffset - delta));
+        cx.stop_propagation();
+        if (offset === this.splitOffset) return;
+        this.splitOffset = offset;
+        cx.notify();
+      })
+      .child(list);
   },
 
   scrollsSideways(list) {

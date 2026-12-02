@@ -33,7 +33,7 @@ export const filterMethods = {
     const row = this.matches().rows.find((r) => r.relative === this.cursor);
     if (row) return this.activateRow(row, cx);
     const hit = this.matches().hits.find((h) => !h.dir);
-    if (hit) this.openFile(this.fileOf(hit.path), cx);
+    if (hit) this.openFromTree(this.fileOf(hit.path), cx);
   },
 
   // A folder picked from the matches opens in the tree, with the filter cleared and the tree

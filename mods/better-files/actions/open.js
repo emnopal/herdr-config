@@ -2,7 +2,7 @@
 // Every viewer has an ID in a shared registry, because a copy of a mod can't name its own
 // tab: it records the tab it was opened in, and the sidebar and menus act through that.
 import { panes, run, shared, setShared, spaces } from "herdr";
-import { baseName } from "../files/model.js";
+import { baseName, parentOf } from "../files/model.js";
 
 const VIEWERS = "better-files.viewers";
 const OPENING_MS = 1500;
@@ -11,6 +11,29 @@ const PRUNE_AFTER_MS = 15000;
 export const viewerEntries = () => shared(VIEWERS) ?? {};
 
 export const openMethods = {
+  openFromTree(file, cx) {
+    if (this.editOnOpen && !file.on) return this.editFile(file, cx);
+    return this.openFile(file, cx);
+  },
+
+  editFile(file, cx) {
+    const space = spaces().find((s) => s.active);
+    if (!space) return;
+    const entry = (shared("file-editor.openTabs") ?? {})[file.path];
+    const existing = !file.on && space.tabs?.find((tab) => tab.id === entry?.tabId && !tab.settled);
+    if (existing && panes().some((pane) => pane.tab === existing.id && pane.mod === "file-editor")) {
+      run("tab.select", { id: existing.id });
+    } else {
+      run("tab.new", {
+        space: space.id,
+        name: baseName(file.path),
+        mod: "file-editor",
+        props: { folder: parentOf(file.path), file: baseName(file.path), on: file.on ?? null, viewMode: "code" },
+      });
+    }
+    cx?.notify();
+  },
+
   setViewer(id, change) {
     const entries = viewerEntries();
     setShared(VIEWERS, { ...entries, [id]: { ...entries[id], ...change } });

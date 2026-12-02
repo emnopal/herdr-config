@@ -25,6 +25,26 @@ Based on VladTemp27/herdr-orca, with usage presentation and reader adapted from 
 
 Graph plugins: https://github.com/rabeeh-ta/herdr-git-graph (installed as `sidebar-git-graph`) and https://github.com/werlang/herdr-git-graph (installed as `git-graph`). Upstream documentation is saved in `licenses/`.
 
+Click a local file in Better Files or press Enter on a tree or filter result to edit it in a Herdr tab. Save with Cmd+S / Ctrl+S or the Save button. Right-click and choose **Preview** for the read-only viewer. Set `settings.editOnOpen` to `false` in Better Files' `mod.json` to make that viewer the default again. Remote files open in the viewer by default. Upstream notes that explicitly editing and saving a remote file may reset its permissions.
+
+File Editor shortcuts on Mac:
+
+| Shortcut | Action |
+| --- | --- |
+| Cmd+S | Save |
+| Cmd+F / Cmd+Option+F | Find / Replace |
+| Ctrl+G | Go to line or line:column |
+| Option+Up/Down | Move selected lines |
+| Option+Shift+Up/Down | Duplicate selected lines |
+| Cmd+Shift+K | Delete selected lines |
+| Cmd+/ | Toggle line comments in languages with a supported line-comment prefix |
+| Cmd+D | Select the word at the cursor, then jump to its next match |
+| Cmd+Shift+L | Highlight matches for the selection or current word in Find |
+| Cmd+\ | Split editor right |
+| Option+Z | Toggle word wrap |
+
+The bundled File Editor is based on upstream commit `dca76d006882bfc4f1303bf36ec7ee6cb1cef933`. [Upstream File Editor](https://github.com/werlang/herdr-file-editor)
+
 ## Insights
 
 The active layout is now `orca-personal-insights` (`layouts/orca-personal-insights.json`), with Insights immediately after Detailed Git Graph. The original `orca-personal` layout remains available. Both layout shortcut sections are included in `keys.json`.

@@ -61,6 +61,12 @@
       "description": "Your changes. A setting left out uses its default.",
       "additionalProperties": false,
       "properties": {
+        "editOnOpen": {
+          "title": "Edit local files on open",
+          "description": "Open local files in the bundled File Editor from the tree or filter. The right-click menu still offers Preview.",
+          "type": "boolean",
+          "default": false
+        },
         "refresh": {
           "type": "object",
           "additionalProperties": false,

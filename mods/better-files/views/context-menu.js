@@ -15,8 +15,9 @@ export const contextMenuMethods = {
     const groups = [];
     if (!target.dir)
       groups.push([
-        { id: "open", label: "Open", run: (cx) => this.openFile(file, cx) },
-        { id: "open-tab", label: "Open in new tab", run: (cx) => this.openInNewTab(file, cx) },
+        { id: "edit", label: "Edit in Herdr", run: (cx) => this.editFile(file, cx) },
+        { id: "open", label: "Preview", run: (cx) => this.openFile(file, cx) },
+        { id: "open-tab", label: "Preview in new tab", run: (cx) => this.openInNewTab(file, cx) },
       ]);
     groups.push([
       ...editors.map((e) => ({

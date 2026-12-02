@@ -57,8 +57,9 @@ export const treeMethods = {
 
   clickFile(relative, event, cx) {
     const file = this.fileOf(relative);
-    if (event?.click_count === 2) this.keepFile(file, cx);
-    else this.openFile(file, cx);
+    if (event?.click_count === 2) {
+      if (!this.editOnOpen || file.on) this.keepFile(file, cx);
+    } else this.openFromTree(file, cx);
   },
 
   // match: the row's place among the filter's matches, which decides whether it shows open.

@@ -1,0 +1,7 @@
+{
+  "name": "file-editor",
+  "version": "0.4.0",
+  "title": "File Explorer & Editor",
+  "description": "File explorer tree and tabbed file editor with syntax highlighting, Markdown, SVG, CSV and XLSX previews, image zoom, in-editor find and replace, workspace search and replace, and live reload",
+  "place": "none"
+}
