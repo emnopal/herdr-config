@@ -77,11 +77,14 @@ export default class Tabs extends View {
   syncPanel(space, panel, body, enabled) {
     if (!space || !panel) return;
     const now = panel.hidden ? null : body?.active ?? null;
+    const disabled = (id) => props()?.gitControlsOnly && (id === "changes" || id === "graph");
     if (space.id !== this.space) {
       const first = this.space === undefined;
       this.space = space.id; this.pending = null;
       if (!(first && !(space.id in this.panels))) {
-        const stored = this.panels[space.id] ?? null, want = enabled.includes(stored) ? stored : null;
+        const stored = this.panels[space.id] ?? null;
+        const target = disabled(stored) ? "git-controls" : stored;
+        const want = enabled.includes(target) ? target : null;
         if (want !== now) {
           this.pending = { want, until: Date.now() + 1000 };
           if (want) { run("layout.select", { stack: "panel-body", child: want }); run("layout.show", { id: "panel" }); }
@@ -94,6 +97,11 @@ export default class Tabs extends View {
     if (this.pending) {
       if (this.pending.want !== now && Date.now() < this.pending.until) return;
       this.pending = null;
+    }
+    if (disabled(now) && enabled.includes("git-controls")) {
+      this.pending = { want: "git-controls", until: Date.now() + 1000 };
+      run("layout.select", { stack: "panel-body", child: "git-controls" });
+      return;
     }
     if (this.panels[space.id] === now) return;
     this.panels[space.id] = now;
@@ -134,7 +142,7 @@ export default class Tabs extends View {
       : 10;
     const panel = find(root, "panel"), body = find(root, "panel-body");
     // Restore only panels that this layout provides.
-    const enabled = ["files", "changes", ...(props()?.gitGraph ? ["graph"] : []), ...(props()?.betterPanels ? ["pull-requests", "linear-issues", "git-controls"] : [])].filter(id => body?.children?.some(c => c.id === id));
+    const enabled = ["files", ...(props()?.gitControlsOnly ? [] : ["changes", ...(props()?.gitGraph ? ["graph"] : [])]), ...(props()?.betterPanels ? ["pull-requests", "linear-issues", "git-controls"] : [])].filter(id => body?.children?.some(c => c.id === id));
     this.syncPanel(space, panel, body, enabled);
     const panelButton = (id, label, icon) => {
       const on = panel && !panel.hidden && body?.active === id;

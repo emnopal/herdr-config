@@ -27,8 +27,9 @@ let sidebar;
 let hideExcalidraw = false;
 let gitGraph = false;
 let betterPanels = false;
+let gitControlsOnly = false;
 const env = {
-  props: () => ({ hideExcalidraw, gitGraph, betterPanels }),
+  props: () => ({ hideExcalidraw, gitGraph, betterPanels, gitControlsOnly }),
   View: class {}, div: element, v_flex: element, h_flex: element, svg: element, image: element,
   theme: () => new Proxy({}, { get: () => "#000" }), settings: () => ({ zoom: 1 }), window: () => ({ platform: "macos" }),
   layout: () => ({ id: "root", children: [sidebar, { id: "panel", hidden: true, children: [{ id: "panel-body", children: [{ id: "files" }, { id: "changes" }, { id: "graph" }, { id: "pull-requests" }, { id: "linear-issues" }, { id: "git-controls" }] }] }] }), shared: (k) => state[k],
@@ -88,6 +89,13 @@ find(tabs.render(), "better-search").handlers.on_click();
 assert.deepEqual(calls, [["mod.open", { name: "better-search" }]]);
 assert.equal(find(tabs.render(), "panel-pull-requests"), null);
 assert.equal(find(tabs.render(), "panel-linear-issues"), null);
+gitControlsOnly = true;
+assert.equal(find(tabs.render(), "panel-changes"), null);
+assert.equal(find(tabs.render(), "panel-graph"), null);
+assert.ok(find(tabs.render(), "panel-git-controls"));
+calls.length = 0;
+tabs.syncPanel({ id: "repo" }, { hidden: false }, { active: "changes" }, ["files", "git-controls"]);
+assert.deepEqual(calls, [["layout.select", { stack: "panel-body", child: "git-controls" }]]);
 env.props = () => ({ gitTools: true, issuesPanel: true });
 const navigationSource = fs.readFileSync(path.join(__dirname, "../sidebar-nav/main.js"), "utf8")
   .replace(/^import .*;\r?\n/gm, "").replace("export default class", "globalThis.Navigation = class");

@@ -1,7 +1,7 @@
 // The panel's top half, VS Code's Source Control: the commit box and the
 // Staged Changes / Changes groups, plus the header's sync button and its menu.
 // The data (groups, upstream counts, operation, stashes) is read by the Graph
-// that owns this; a row's click opens its diff in the Graph's bottom half.
+// that owns this; a row's click opens its diff in a workspace tab.
 import { div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { notify, openOverlay, readTextFile } from "herdr";
@@ -18,7 +18,7 @@ const STATUS_WORD = { M: "modified", A: "added", D: "deleted", U: "untracked", R
 export const statusColor = (t, s) => ({ A: t.ansi2, U: t.ansi2, D: t.ansi1, "!": t.ansi1 })[s] ?? t.ansi3;
 const item = (label, glyph, action) => ({ label, icon: glyph, action });
 
-function buildTree(files) {
+export function buildTree(files) {
   const root = { name: "", path: "", isDir: true, children: new Map(), files: [] };
   for (const f of files) {
     const parts = f.path.split("/");
@@ -38,7 +38,7 @@ function buildTree(files) {
   return root;
 }
 
-function compactTree(node) {
+export function compactTree(node) {
   for (const [key, child] of node.children) {
     if (child.isDir) {
       compactTree(child);
@@ -54,7 +54,7 @@ function compactTree(node) {
   }
 }
 
-function flattenTree(node, group, collapsedFolders, depth = 0) {
+export function flattenTree(node, group, collapsedFolders, depth = 0) {
   const rows = [];
   const entries = [...node.children.values()].sort((a, b) => {
     if (a.isDir !== b.isDir) return a.isDir ? -1 : 1;
@@ -318,16 +318,15 @@ export class Changes {
   // A Crew row: the status letter in the 16px gutter, the name (12 medium: a long list in semibold reads as a wall), its folder (11 dim), hover actions.
   fileRow(file, group, i, t, cursor = false) {
     const g = this.g, key = `${group}-${i}`, hovered = this.hover === key;
-    const selected = g.diffFile?.path === file.path && g.diffFile.group === group;
     // An untracked folder git won't list into (a nested repository) comes as "dir/": its name keeps the slash.
     const dir = file.path.endsWith("/"), path = dir ? file.path.slice(0, -1) : file.path;
     const slash = path.lastIndexOf("/"), name = path.slice(slash + 1) + (dir ? "/" : ""), folder = slash >= 0 ? path.slice(0, slash) : "";
     return h_flex().id(`git-file-${key}`).h(28).flex_none().px(8).gap(8).items_center().rounded(8).cursor_pointer()
-      .when(selected || cursor, (e) => e.bg(t.selected)).hover((s) => s.bg(selected || cursor ? t.selected : t.hover))
+      .when(cursor, (e) => e.bg(t.selected)).hover((s) => s.bg(cursor ? t.selected : t.hover))
       .when(cursor, (e) => e.px(7).border_1().border_color(t.accent))
       .accessibility_label(`${file.path} (${STATUS_WORD[file.status] ?? file.status})`)
       .on_hover((h, cx) => this.hovered(key, h, cx))
-      .on_click((_e, cx) => { g.region = "changes"; g.openFile(file, group, cx); })
+      .on_click(() => g.openFile(file, group))
       .child(div().w(16).flex_none().text_center().text_size(K.SIZE.meta).font_semibold().text_color(statusColor(t, file.status)).child(file.status))
       .child(h_flex().flex_1().min_w(0).gap(8).items_center()
         .child(div().flex_none().max_w_full().truncate().text_size(K.SIZE.body).font_medium().text_color(file.status === "D" ? t.muted : t.foreground).child(name))
@@ -371,14 +370,13 @@ export class Changes {
   fileRowTree(item, group, i, t, cursor = false) {
     const file = item.file;
     const g = this.g, key = `${group}-tree-${i}`, hovered = this.hover === key;
-    const selected = g.diffFile?.path === file.path && g.diffFile.group === group;
     const indent = Math.min(item.depth * 14, 84);
     return h_flex().id(`git-file-${key}`).h(28).flex_none().pl(8 + indent).pr(8).gap(6).items_center().rounded(8).cursor_pointer()
-      .when(selected || cursor, (e) => e.bg(t.selected)).hover((s) => s.bg(selected || cursor ? t.selected : t.hover))
+      .when(cursor, (e) => e.bg(t.selected)).hover((s) => s.bg(cursor ? t.selected : t.hover))
       .when(cursor, (e) => e.px(7 + indent).border_1().border_color(t.accent))
       .accessibility_label(`${file.path} (${STATUS_WORD[file.status] ?? file.status})`)
       .on_hover((h, cx) => this.hovered(key, h, cx))
-      .on_click((_e, cx) => { g.region = "changes"; g.openFile(file, group, cx); })
+      .on_click(() => g.openFile(file, group))
       .child(div().w(16).flex_none().text_center().text_size(K.SIZE.meta).font_semibold().text_color(statusColor(t, file.status)).child(file.status))
       .child(div().flex_1().min_w(0).truncate().text_size(K.SIZE.body).font_medium().text_color(file.status === "D" ? t.muted : t.foreground).child(item.name))
       .when(hovered && group === "staged", (e) => e.child(this.rowButton(`git-unstage-${key}`, "minus", "Unstage", t,

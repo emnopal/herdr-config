@@ -7,8 +7,9 @@ import * as R from "../repos.js";
 import { executeAction } from "../execute.js";
 import { tmpdir } from "node:os";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, statSync, symlinkSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, statSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
+import { runInNewContext } from "node:vm";
 import assert from "node:assert/strict";
 
 const env = { ...process.env, GIT_AUTHOR_NAME: "T", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "T", GIT_COMMITTER_EMAIL: "t@t", GIT_CONFIG_GLOBAL: "/dev/null" };
@@ -16,6 +17,53 @@ const sh = (cwd, ...args) => execFileSync("git", args, { cwd, env, encoding: "ut
 const git = (cwd, args) => { const r = spawnSync("git", args, { cwd, env, encoding: "utf8" }); return { code: r.status, stdout: r.stdout, stderr: r.stderr }; };
 let n = 0;
 const commit = (cwd, msg) => { n++; writeFileSync(join(cwd, `${msg}.txt`), msg); sh(cwd, "add", "."); execFileSync("git", ["commit", "-qm", msg], { cwd, env: { ...env, GIT_AUTHOR_DATE: `2026-01-01T00:00:${String(n).padStart(2, "0")}`, GIT_COMMITTER_DATE: `2026-01-01T00:00:${String(n).padStart(2, "0")}` } }); };
+
+// Editor and panel focus must follow the editor's directory, even with no prior Git visit.
+const space = { id: "space", active: true, folder: "/Users/test", tabs: [{ id: "editor", active: true }] };
+const editorPane = { pane: "file", tab: "editor", terminal: null, mod: "file-editor", cwd: space.folder };
+let focus = { space: space.id, tab: "editor", pane: "file", terminal: null, cwd: space.folder };
+const entries = { "/repo/nested/file.js": { root: "/repo/nested", tabId: "editor" } };
+const launched = [], paneList = [editorPane], sharedState = { "file-editor.openTabs": entries };
+const graphSource = readFileSync(new URL("../graph.js", import.meta.url), "utf8")
+  .replace(/^import [^;]+;$/gm, "").replace("export class Graph", "class Graph");
+const graph = runInNewContext(graphSource + "\n({ location, Graph })", {
+  spaces: () => [space], focused: () => focus, panes: () => paneList,
+  shared: (key) => sharedState[key], setShared: (key, value) => { sharedState[key] = value; }, run: (...args) => launched.push(JSON.parse(JSON.stringify(args))),
+});
+assert.equal(graph.location().cwd, "/repo/nested");
+focus = null;
+assert.equal(graph.location().cwd, "/repo/nested");
+graph.Graph.prototype.openDiff.call({ root: "/repo", on: "remote" }, { hash: "abc" }, { path: "nested/file.js" });
+assert.deepEqual(launched, [["tab.new", {
+  name: "file.js (diff)", mod: "git-graph",
+  props: { folder: "/repo", on: "remote", diffFile: "nested/file.js", diffKind: "commit", diffHash: "abc" },
+}]]);
+
+launched.length = 0;
+for (const [group, label] of [["changes", "diff"], ["staged", "staged"]]) {
+  graph.Graph.prototype.openFile.call({ root: "/repo", on: "remote" }, { path: "nested/file.js" }, group);
+  assert.deepEqual(launched.pop(), ["tab.new", {
+    name: group === "changes" ? "file.js (diff) · 2" : `file.js (${label})`, mod: "git",
+    props: { folder: "/repo", on: "remote", diffFile: "nested/file.js", group },
+  }]);
+}
+const source = { root: "/repo", on: "remote" }, file = { path: "nested/file.js" };
+graph.Graph.prototype.openFile.call(source, file, "changes");
+assert.equal(launched.length, 0, "A second click while the tab opens does not create a duplicate");
+space.tabs.push({ id: "diff-tab", name: "file.js (diff) · 2" });
+paneList.push({ tab: "diff-tab", mod: "git" });
+graph.Graph.prototype.openFile.call(source, file, "changes");
+assert.deepEqual(launched.pop(), ["tab.select", { id: "diff-tab" }]);
+graph.Graph.prototype.openFile.call(source, { path: "other/file.js" }, "changes");
+assert.equal(launched.pop()[1].name, "file.js (diff) · 3");
+const manyLines = "@@ -1,3001 +1,3001 @@\n" + " context\n".repeat(3001);
+assert.equal(G.diffRows(manyLines).length, 3000);
+assert.equal(G.diffRows(manyLines, true).at(-1).number, 3001);
+assert.equal(graph.location("/repo", "remote").on, "remote");
+
+assert.deepEqual(G.joinFiles("M\0dir/café.js\0", "3\t2\tdir/café.js\0"), [
+  { path: "dir/café.js", status: "M", add: 3, del: 2, binary: false },
+]);
 
 // A repo with a bare remote: main, feature (merged), fix (open), a tag.
 const base = mkdtempSync(join(tmpdir(), "herdr-git-graph-")), remote = join(base, "remote.git"), repo = join(base, "repo");

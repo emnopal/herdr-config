@@ -679,6 +679,7 @@ export default class GitGraph extends View {
   async readDiff(root) {
     let path = this.diffFile;
     const on = this.diffOn;
+    const context = this.diffFullFile ? ["--unified=1000000"] : [];
 
     if (path && root && path.startsWith(root + "/")) {
       path = path.slice(root.length + 1);
@@ -693,7 +694,7 @@ export default class GitGraph extends View {
       const r = await exec(
         "git",
         [
-          ...READ,
+          ...READ, "--literal-pathspecs",
           "show",
           "-m",
           "--first-parent",
@@ -702,6 +703,7 @@ export default class GitGraph extends View {
           "--no-ext-diff",
           "--no-textconv",
           "--no-color",
+          ...context,
           this.diffHash,
           "--",
           path,
@@ -718,13 +720,14 @@ export default class GitGraph extends View {
 
     // Working tree: an untracked file has no git diff at all, so synthesize
     // an all-added diff from its contents instead.
-    const tracked = await exec("git", [...READ, "ls-files", "--error-unmatch", "--", path], { cwd: root, on });
+    const tracked = await exec("git", [...READ, "--literal-pathspecs", "ls-files", "--error-unmatch", "--", path], { cwd: root, on });
     if (tracked.code !== 0) {
       const fullPath = path.startsWith("/") ? path : `${root}/${path}`;
       const text = await readTextFile(fullPath, { on }).catch(() => null);
       if (text === null) return "Cannot preview this file (binary, too large, or unreadable)";
       if (text.includes("\0")) return "Binary file · cannot be diffed";
-      const lines = text.slice(0, 400000).replace(/\n$/, "").split("\n").slice(0, 1500);
+      const lines = (this.diffFullFile ? text : text.slice(0, 400000)).replace(/\n$/, "").split("\n");
+      if (!this.diffFullFile) lines.splice(1500);
       const header = `--- /dev/null\n+++ b/${path}\n@@ -0,0 +1,${lines.length} @@\n`;
       return header + lines.map((l) => `+${l}`).join("\n");
     }
@@ -733,12 +736,13 @@ export default class GitGraph extends View {
     const r = await exec(
       "git",
       [
-        ...READ,
+        ...READ, "--literal-pathspecs",
         "diff",
         ...(head.code === 0 ? ["HEAD"] : ["--cached"]),
         "--no-ext-diff",
         "--no-textconv",
         "--no-color",
+        ...context,
         "--",
         path,
       ],
@@ -1354,6 +1358,17 @@ export default class GitGraph extends View {
               .child(this.diffViewButton("inline", "mods/git-graph/icons/diff-inline.svg", "Inline view", t, cx))
               .child(this.diffViewButton("split", "mods/git-graph/icons/diff-split.svg", "Side-by-side view", t, cx))
               .child(this.diffViewButton("stacked", "mods/git-graph/icons/diff-stacked.svg", "Stacked view", t, cx))
+          )
+          .child(
+            div().id("diff-tab-full-file").flex_none().px(7).py(3).rounded(4).bg(color(t.raised))
+              .text_size(11).cursor_pointer().hover((style) => style.bg(color(t.hover)))
+              .tooltip(this.diffFullFile ? "Show diff hunks" : "Show the whole file with changes highlighted")
+              .on_click((_e, cx) => {
+                if (this.diffLoading) return;
+                this.diffFullFile = !this.diffFullFile;
+                this.loadDiffTab(cx);
+              })
+              .child(this.diffFullFile ? "Diff only" : "Full file")
           )
           .child(this.diffWrapButton(t, cx))
           .child(

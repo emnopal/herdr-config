@@ -128,25 +128,10 @@
                     "mod": "my-tabs",
                     "props": {
                       "hideExcalidraw": true,
-                      "gitGraph": true,
+                      "gitControlsOnly": true,
                       "betterPanels": true
                     }
                   }
-                },
-                {
-                  "id": "actions",
-                  "type": "block",
-                  "content": {
-                    "mod": "t3-actions",
-                    "props": {
-                      "block": "actions"
-                    }
-                  },
-                  "size": {
-                    "px": 108
-                  },
-                  "background": "chrome",
-                  "window_drag": true
                 },
                 {
                   "id": "panel-toggle",
@@ -222,13 +207,6 @@
                           "type": "block",
                           "content": {
                             "mod": "better-changes"
-                          }
-                        },
-                        {
-                          "id": "graph",
-                          "type": "block",
-                          "content": {
-                            "mod": "sidebar-git-graph"
                           }
                         },
                         {

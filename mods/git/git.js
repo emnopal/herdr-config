@@ -502,19 +502,21 @@ export function fileArgs(commit) {
   checkCommit(commit);
   const range = commit.parents.length ? [commit.parents[0], commit.hash] : null;
   const base = range ? ["diff", "--no-renames", "--no-ext-diff", ...range] : ["diff-tree", "--root", "--no-commit-id", "-r", "--no-renames", commit.hash];
-  return { status: [...base, "--name-status"], numstat: [...base, "--numstat"] };
+  return { status: [...base, "--name-status", "-z"], numstat: [...base, "--numstat", "-z"] };
 }
 
 export function joinFiles(statusText, numstatText) {
   const stats = new Map();
-  for (const line of numstatText.split("\n").filter(Boolean)) {
-    const [a, d, ...path] = line.split("\t");
+  for (const record of numstatText.split("\0").filter(Boolean)) {
+    const [a, d, ...path] = record.split("\t");
     stats.set(path.join("\t"), { add: Number(a) || 0, del: Number(d) || 0, binary: a === "-" });
   }
-  return statusText.split("\n").filter(Boolean).map((line) => {
-    const [s, ...path] = line.split("\t"), p = path.join("\t");
-    return { path: p, status: s[0], ...(stats.get(p) ?? { add: 0, del: 0 }) };
-  });
+  const fields = statusText.split("\0"), files = [];
+  for (let i = 0; i + 1 < fields.length; i += 2) {
+    const [status, path] = [fields[i][0], fields[i + 1]];
+    files.push({ path, status, ...(stats.get(path) ?? { add: 0, del: 0 }) });
+  }
+  return files;
 }
 
 export function diffArgs(commit, path) {
@@ -526,11 +528,11 @@ export function diffArgs(commit, path) {
 }
 
 // Numbers each diff line once, so a frame only draws the rows on screen.
-export function diffRows(text) {
+export function diffRows(text, full = false) {
   const all = text.replace(/\n$/, "").split("\n"), first = all.findIndex((l) => l.startsWith("@@"));
   if (first < 0) return null;
   let old = 0, next = 0;
-  return all.slice(first, first + 3000).map((raw) => {
+  return all.slice(first, full ? undefined : first + 3000).map((raw) => {
     const line = raw.length > 2000 ? raw.slice(0, 2000) + "…" : raw;
     const m = /^@@ -(\d+)(?:,\d+)? \+(\d+)/.exec(line);
     if (m) { old = +m[1]; next = +m[2]; return { kind: "@", text: line }; }

@@ -1,6 +1,6 @@
 # Orca Personal
 
-Orca for Herdr with the original status-bar usage strip, no usage bars in the left sidebar, and no Excalidraw tab-bar button or shortcut. Git Graph toggles Rabeeh’s graph in the right sidebar. Detailed Git Graph opens Werlang’s graph in a full-size tab, reusing the named tab in the current space. Both plugins include Git write actions; use their confirmations carefully. Werlang’s optional cleanup action launches OpenCode. Other Orca features stay in place. The shared tab bar keeps Excalidraw visible in layouts that do not set this option.
+Orca for Herdr with the original status-bar usage strip, no usage bars in the left sidebar, and no Excalidraw tab-bar button or shortcut. Detailed Git Graph opens Werlang’s graph in a full-size tab, reusing the named tab in the current space. Both plugins include Git write actions; use their confirmations carefully. Werlang’s optional cleanup action launches OpenCode. Other Orca features stay in place. The shared tab bar keeps Excalidraw visible in layouts that do not set this option.
 
 The active layout is `layouts/orca-personal-insights.json`; `orca-personal.json` is also available. `mods/` holds the bundled plugins, `themes/oled-dark.json` provides the OLED-dark palette, and `keys.json` contains layout-specific shortcuts. No credentials, session logs, or application state are included.
 
@@ -57,9 +57,9 @@ Files now uses Better Files; the Search icon opens Better Search (also Cmd+Alt+P
 
 ## Git Controls
 
-Git Controls is a separate right-side panel using the unmodified `git` mod from https://github.com/s16777216/herdr-git. Its toolbar button sits beside the other panel controls. The plugin handles staging, commits, discard, sync, branch selection, stash actions, hunks and the commit graph. Upstream docs and license are in `licenses/git-controls/`.
+Git Controls is the source-control panel, based on the `git` mod from https://github.com/s16777216/herdr-git. The personal layouts show Git Controls in the toolbar and retain Better Changes for re-enabling. Commit details group files into folders, and clicking a file opens its diff in a main-workspace tab. The plugin handles staging, commits, discard, sync, branch selection, stash actions, hunks and the commit graph. Upstream docs and license are in `licenses/git-controls/`.
 
-Better Changes is restored to upstream 2.7.0 code and behavior. Only `mod.json` placement remains `none` because the layouts already provide its slot. All custom source-control menus, operation forms and their tests have been removed. Existing Git Graph and Detailed Git Graph panels remain available.
+Better Changes is restored to upstream 2.7.0 code and behavior. Only `mod.json` placement remains `none` because the layouts already provide its slot. All custom source-control menus, operation forms and their tests have been removed. Detailed Git Graph remains available from the left sidebar.
 
 ## Automations
 
@@ -67,4 +67,4 @@ The Automations CLI and login scheduler remain installed and running with an emp
 
 ## Toolbar and sidebar
 
-Detailed Git Graph and Insights now open from the left sidebar. Insights uses the plugin’s original toolbar view, moved into the sidebar without changing its code. PRs and Issues buttons are hidden from the top bar; their plugins and panel blocks remain installed, and the sidebar Issues link still works. Files, Changes, Git Graph, Git Controls and Search remain in the top bar.
+Detailed Git Graph and Insights now open from the left sidebar. Insights uses the plugin’s original toolbar view, moved into the sidebar without changing its code. PRs and Issues buttons are hidden from the top bar; their plugins and panel blocks remain installed, and the sidebar Issues link still works. The top bar shows Files, Git Controls and Search.

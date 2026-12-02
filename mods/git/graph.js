@@ -3,13 +3,13 @@
 // a pane. Labels take double-clicks (checkout) and right-clicks (menus).
 import { div, svg, PathBuilder } from "gpui-kit";
 import { v_flex, h_flex, Scrollbar, v_virtual_list, VirtualListScrollHandle } from "gpui-base";
-import { spaces, panes, focused, watchFolder, readTextFile, theme, settings, props, shared, setShared, openOverlay, home, notify, knownAgents, updates, nextCommand } from "herdr";
+import { spaces, panes, focused, run, watchFolder, readTextFile, theme, settings, props, shared, setShared, openOverlay, home, notify, knownAgents, updates, nextCommand } from "herdr";
 import { exec } from "./kit.js";
 import { layoutLanes } from "./lanes.js";
 import { READ, STATUS, UNCOMMITTED, LABEL, logArgs, parseLog, parseStatus, parseBranches, withUncommitted, labelsOf, hitLabel,
-  menuFor, menuHeight, fileArgs, joinFiles, diffArgs, diffRows, dialogFor } from "./git.js";
+  menuFor, menuHeight, fileArgs, joinFiles, diffRows, dialogFor } from "./git.js";
 import { perform, openDialog } from "./act.js";
-import { Changes } from "./changes.js";
+import { Changes, buildTree, compactTree, flattenTree, statusColor } from "./changes.js";
 import { REFS } from "./branches.js";
 import { parseGroups, parseAheadBehind, parseStashes, STASH_LIST, operationOf } from "./scm.js";
 import { HUNK_DIFF, patchFor } from "./hunks.js";
@@ -21,15 +21,55 @@ import { depthOf, unsearched, findArgs, parseFound, RISKY, riskyKeys, REPO_STATU
 // While a mod holds the keyboard (this panel, "focusable"), no pane or terminal is focused:
 // the panel keeps showing the place it showed, in the same space.
 let lastPlace = null;
-function location(folder) {
-  if (folder) return { cwd: folder, on: null };
+function location(folder, machine = null) {
+  if (folder) return { cwd: folder, on: machine };
   const space = spaces().find((s) => s.active), f = focused();
-  if (f && !f.pane && !f.cwd && lastPlace?.space === f.space) return lastPlace.where;
-  const pane = f?.pane ? panes().find((p) => p.pane === f.pane) : null;
-  const on = f?.pane === null ? (f.terminal?.includes("/") ? f.terminal.split("/")[0] : null) : space?.machine ?? null;
-  const where = { cwd: pane?.cwd || f?.cwd || space?.folder, on };
-  if (f) lastPlace = { space: f.space, where };
+  const all = panes();
+  const pane = all.find((p) => p.pane === f?.pane);
+  const tab = f?.tab ?? space?.tabs?.find((t) => t.active)?.id;
+  const editor = tab && Object.values(shared("file-editor.openTabs") ?? {}).find((entry) => entry?.tabId === tab);
+  const terminalCwd = f?.terminal && !pane?.mod ? pane?.cwd || f.cwd : null;
+  const cwd = terminalCwd || editor?.root;
+  if (!cwd && lastPlace?.space === space?.id && lastPlace?.where.cwd) return lastPlace.where;
+  const terminal = all.find((p) => p.tab === tab && p.terminal && p.cwd)
+    ?? all.find((p) => p.terminal && p.cwd && space?.tabs?.some((t) => t.id === p.tab));
+  const on = terminalCwd && f.pane === null
+    ? (f.terminal.includes("/") ? f.terminal.split("/")[0] : null)
+    : space?.machine ?? null;
+  const where = { cwd: cwd || terminal?.cwd || space?.folder, on };
+  lastPlace = { space: space?.id, where };
   return where;
+}
+
+const DIFF_TABS = "git-controls.diff-tabs";
+
+function openDiffTab(name, mod, props) {
+  const space = spaces().find((s) => s.active);
+  if (!space) return;
+  const key = JSON.stringify([space.id, mod, props.on, props.folder, props.group ?? props.diffKind, props.diffHash, props.diffFile]);
+  const now = Date.now();
+  const tabs = space.tabs.filter((tab) => !tab.settled);
+  const allTabs = spaces().flatMap((s) => s.tabs).filter((tab) => !tab.settled);
+  const paneList = panes();
+  const entries = Object.fromEntries(Object.entries(shared(DIFF_TABS) ?? {}).filter(([, entry]) =>
+    entry.until > now || allTabs.some((tab) => entry.id ? tab.id === entry.id : tab.name === entry.name)));
+  const entry = entries[key];
+  if (entry) {
+    const tab = tabs.find((tab) => (entry.id ? tab.id === entry.id : tab.name === entry.name)
+      && paneList.some((pane) => pane.tab === tab.id && pane.mod === mod));
+    if (tab) {
+      setShared(DIFF_TABS, { ...entries, [key]: { ...entry, id: tab.id } });
+      run("tab.select", { id: tab.id });
+      return;
+    }
+    if (entry.until > now) return;
+  }
+
+  const reserved = new Set([...tabs.map((tab) => tab.name), ...Object.values(entries).filter((entry) => entry.until > now).map((entry) => entry.name)]);
+  let title = name;
+  for (let i = 2; reserved.has(title); i++) title = `${name} · ${i}`;
+  setShared(DIFF_TABS, { ...entries, [key]: { name: title, until: now + 1500 } });
+  run("tab.new", { name: title, mod, props });
 }
 
 const PAGE = 300, ROW = 24, LANE = 12, PAD = 6, DIFF_ROW = 20;
@@ -96,9 +136,9 @@ const folderState = () => ({
   workspace: null, statuses: new Map(), opened: null, skipped: false,
   base: [], commits: [], rows: [], lanes: 1, labels: new Map(), index: new Map(), hasMore: false, limit: PAGE, files: [], ctx: null,
   head: null, current: null, branches: [], remoteNames: [], signature: null, scope: null, moreAsked: null,
-  selected: null, details: null, diff: null,
+  selected: null, details: null,
   statusRaw: null, groups: { staged: [], changes: [], conflicts: [] }, upstream: null, ahead: 0, behind: 0, operation: null, stashes: [],
-  diffFile: null, fileDiff: null,
+  fileDiff: null,
 });
 
 // Everything the table shows for a folder, in one round of git calls: each
@@ -169,9 +209,14 @@ const tagsShown = () => shared("git-graph.tags") === true;
 
 export class Graph {
   init(cx) {
-    this.folder = props()?.folder ?? null;
+    const p = props();
+    this.folder = p?.folder ?? null;
+    this.machine = p?.on ?? null;
+    this.diffFile = this.folder && typeof p.diffFile === "string" && p.diffFile
+      && (p.group === "staged" || p.group === "changes") ? { path: p.diffFile, group: p.group } : null;
     // A scrollbar finds its list by name: each copy (panel, pane) needs its own.
     this.listId = `graph-rows-${Math.random().toString(36).slice(2)}`;
+    this.commitFolders = new Set();
     this.diffId = `${this.listId}-diff`;
     this.all = true; this.remotes = true; this.wide = false; this.graphMax = 160; this.scale = null;
     this.graphCollapsed = localStorage.getItem("git-graph.collapsed") === "true";
@@ -191,7 +236,7 @@ export class Graph {
     // the open diff), each with a cursor kept by id so it follows the data ({ id, next, index }).
     this.region = null; this.keepRegion = false; this.cur = { changes: {}, graph: {} }; this.top = 0;
     this.scroll = VirtualListScrollHandle.new();
-    cx.spawn(async (cx) => {
+    if (!this.diffFile) cx.spawn(async (cx) => {
       for (;;) {
         const cmd = await nextCommand();
         if (cmd === "focus") this.focusIn();
@@ -205,12 +250,12 @@ export class Graph {
     this.changes = new Changes(this); this.changes.init(cx);
     this.reset();
     this.refresh(cx);
-    cx.timer.after(1500, (cx) => this.warm(cx));
+    if (!this.folder) cx.timer.after(1500, (cx) => this.warm(cx));
     // No polling: remote spaces and the Manygit list read again when the space or tab
     // changes (see render), after an action, and on the refresh button.
   }
 
-  key() { return JSON.stringify(location(this.folder)); }
+  key() { return JSON.stringify(location(this.folder, this.machine)); }
 
   reset() {
     Object.assign(this, folderState());
@@ -291,7 +336,7 @@ export class Graph {
   // load for the old one finds itself stale and drops its result.
   // timer: the 15 s re-read, which doesn't search a folder again that held no repositories.
   refresh(cx, full = true, timer = false) {
-    const { cwd, on } = location(this.folder), context = this.key();
+    const { cwd, on } = location(this.folder, this.machine), context = this.key();
     if (context !== this.context) { this.enter(context); full = true; }
     if (!cwd) { this.state = "nofolder"; return; }
     // A repository opened from the Manygit list loads in place of the folder.
@@ -308,7 +353,7 @@ export class Graph {
           const read = await readFolder(opened ?? cwd, on, { all, remotes, limit });
           if (stale()) return;
           if (read.state === "norepo") {
-            if (opened) { this.state = "error"; this.error = `${tilde(opened, on)} isn't a git repository any more.`; return; }
+            if (opened || this.diffFile) { this.state = "error"; this.error = `${tilde(opened ?? cwd, on)} isn't a git repository any more.`; return; }
             await this.scan(cwd, on, stale, cx, timer); return;
           }
           if (!opened) this.workspace = null;
@@ -456,7 +501,7 @@ export class Graph {
     this.ctx = { root: this.root, on: this.on, current: this.current, head: this.head, branches: this.branches, remotes: this.remoteNames,
       upstream: this.upstream, ahead: this.ahead, behind: this.behind };
     this.state = commits.length ? "ready" : "empty"; this.error = null;
-    if (this.selected && !this.index.has(this.selected)) { this.selected = null; this.details = null; this.diff = null; }
+    if (this.selected && !this.index.has(this.selected)) { this.selected = null; this.details = null; }
   }
 
   // Ref moves reload the history; other edits only the uncommitted row, at most every 1.5 s.
@@ -602,14 +647,14 @@ export class Graph {
 
   pick(commit, cx) {
     this.region = "bottom"; this.cur.graph = { id: commit.hash, index: this.index.get(commit.hash) };
-    if (this.selected === commit.hash) { this.selected = null; this.details = null; this.diff = null; cx.notify(); return; }
+    if (this.selected === commit.hash) { this.selected = null; this.details = null; cx.notify(); return; }
     this.show(commit, cx);
     this.handle.focus();
     cx.notify();
   }
 
   // The details pane takes the list's bottom: the picked row scrolls back into what's left.
-  show(commit, cx) { this.selected = commit.hash; this.details = null; this.diff = null; this.scroll.scroll_to_item(this.index.get(commit.hash)); this.loadDetails(commit, cx); }
+  show(commit, cx) { this.commitFolders.clear(); this.selected = commit.hash; this.details = null; this.scroll.scroll_to_item(this.index.get(commit.hash)); this.loadDetails(commit, cx); }
 
   loadDetails(commit, cx) {
     const hash = commit.hash, git = (args) => exec("git", [...READ, ...args], { cwd: this.root, on: this.on });
@@ -619,8 +664,8 @@ export class Graph {
       try {
         let details;
         if (commit.uncommitted) {
-          const numstat = this.head ? await git(["diff", "--no-renames", "--no-ext-diff", "--numstat", "HEAD"]) : { stdout: "" };
-          const stats = joinFiles(this.files.map((f) => `${f.status}\t${f.path}`).join("\n"), numstat.stdout);
+          const numstat = this.head ? await git(["diff", "--no-renames", "--no-ext-diff", "--numstat", "-z", "HEAD"]) : { stdout: "" };
+          const stats = joinFiles(this.files.map((f) => `${f.status}\0${f.path}\0`).join(""), numstat.stdout);
           details = { files: stats.slice(0, 500), more: Math.max(0, stats.length - 500) };
         } else {
           const args = fileArgs(commit);
@@ -637,49 +682,31 @@ export class Graph {
     });
   }
 
-  openDiff(commit, file, cx) {
-    this.diff = { path: file.path, rows: null, width: 300 };
-    const hash = commit.hash;
-    cx.spawn(async (cx) => {
-      let rows;
-      try {
-        if (commit.uncommitted && file.untracked) {
-          const text = await readTextFile(`${this.root}/${file.path}`, { on: this.on }).catch(() => null);
-          rows = text === null || text.includes("\0") ? [{ kind: "", text: "Binary or unreadable file" }]
-            : diffRows(`@@ -0,0 +1 @@\n${text.slice(0, 400000).split("\n").slice(0, 3000).map((l) => `+${l}`).join("\n")}`);
-        } else {
-          const r = await exec("git", [...READ, ...diffArgs(commit, file.path)], { cwd: this.root, on: this.on });
-          if (r.code !== 0) throw new Error(r.stderr.trim());
-          rows = diffRows(r.stdout) ?? [{ kind: "", text: file.binary ? "Binary file changed" : "No text changes" }];
-        }
-      } catch (e) { rows = [{ kind: "", text: `Can't show this diff: ${e?.message ?? e}` }]; }
-      if (this.selected === hash && this.diff?.path === file.path) {
-        this.diff = { path: file.path, rows, width: Math.max(300, ...rows.map((r) => r.text.length * 6.6 + 60)) };
-      }
-      cx.notify();
+  openDiff(commit, file) {
+    openDiffTab(`${file.path.split("/").pop()} (diff)`, "git-graph", {
+      folder: this.root,
+      on: this.on,
+      diffFile: file.path,
+      diffKind: commit.uncommitted ? "worktree" : "commit",
+      diffHash: commit.uncommitted ? null : commit.hash,
     });
-    cx.notify();
   }
 
-  // ---- a working-tree file's diff, in the bottom half
-
-  // group: "staged" shows the index against HEAD, "changes" the worktree against the index.
-  openFile(file, group, cx) {
-    this.diffFile = { path: file.path, group };
-    this.cur.changes = { id: `f:${group}:${file.path}`, index: this.cur.changes.index };
-    this.fileDiff = null;
-    this.loadFileDiff(cx);
-    this.handle.focus();
-    cx.notify();
+  // Staged compares the index to HEAD. Changes compares the worktree to the index.
+  openFile(file, group) {
+    if (!this.root) return;
+    const name = file.path.replace(/\/$/, "").split("/").pop();
+    openDiffTab(`${name} (${group === "staged" ? "staged" : "diff"})`, "git", {
+      folder: this.root, on: this.on, diffFile: file.path, group,
+    });
   }
-
-  closeFile(cx) { this.diffFile = null; this.fileDiff = null; this.fileDiffSeq = (this.fileDiffSeq ?? 0) + 1; cx.notify(); }
 
   // Reads the open file's diff again (after any refresh). Hunk buttons only for a
   // modified text file: its status in the group as it is now.
   loadFileDiff(cx) {
     const d = this.diffFile;
     if (!d || !this.root) return;
+    const full = Boolean(this.fullFile);
     const { root, on } = this, seq = this.fileDiffSeq = (this.fileDiffSeq ?? 0) + 1;
     const { staged, changes, conflicts } = this.groups;
     const file = (d.group === "staged" ? staged : [...conflicts, ...changes]).find((f) => f.path === d.path);
@@ -689,19 +716,22 @@ export class Graph {
         if (file?.untracked) {
           const content = await readTextFile(`${root}/${file.path}`, { on }).catch(() => null);
           rows = content === null || content.includes("\0") ? [{ kind: "", text: "Binary or unreadable file" }]
-            : diffRows(`@@ -0,0 +1 @@\n${content.slice(0, 400000).split("\n").slice(0, 3000).map((l) => `+${l}`).join("\n")}`);
+            : diffRows(`@@ -0,0 +1 @@\n${(full ? content : content.slice(0, 400000)).replace(/\n$/, "").split("\n").map((l) => `+${l}`).join("\n")}`, full);
         } else {
-          const r = await exec("git", [...HUNK_DIFF[d.group === "staged" ? "staged" : "unstaged"], d.path], { cwd: root, on });
+          const args = HUNK_DIFF[d.group === "staged" ? "staged" : "unstaged"];
+          // shortcut: files longer than a million lines can still have gaps in full-file mode.
+          const diff = full ? args.map((arg) => arg === "-U3" ? "-U1000000" : arg) : args;
+          const r = await exec("git", [...diff, d.path], { cwd: root, on });
           if (r.code !== 0) throw new Error(r.stderr.trim());
           text = r.stdout;
-          rows = diffRows(text) ?? [{ kind: "", text: !file ? (d.group === "staged" ? "Nothing staged in this file now." : "No changes left in this file.") : text.includes("Binary files") ? "Binary file changed" : "No text changes" }];
+          rows = diffRows(text, full) ?? [{ kind: "", text: !file ? (d.group === "staged" ? "Nothing staged in this file now." : "No changes left in this file.") : text.includes("Binary files") ? "Binary file changed" : "No text changes" }];
         }
       } catch (e) { rows = [{ kind: "", text: `Can't show this diff: ${e?.message ?? e}` }]; }
       if (seq !== this.fileDiffSeq) return;
       let hunk = -1;
       for (const r of rows) if (r.kind === "@") r.hunk = ++hunk;
-      this.fileDiff = { text, rows, hunks: file?.status === "M" && !file.untracked && text !== null && hunk >= 0,
-        width: Math.max(300, ...rows.map((r) => r.text.length * 6.6 + 60 + (r.kind === "@" ? 2 * (HUNK_BUTTON.w + HUNK_BUTTON.gap) : 0))) };
+      this.fileDiff = { text, rows, hunks: !full && file?.status === "M" && !file.untracked && text !== null && hunk >= 0,
+        width: rows.reduce((width, r) => Math.max(width, r.text.length * 6.6 + 60 + (r.kind === "@" ? 2 * (HUNK_BUTTON.w + HUNK_BUTTON.gap) : 0)), 300) };
       cx.notify();
     });
   }
@@ -733,10 +763,10 @@ export class Graph {
     this.handle.focus();
   }
 
-  // The regions there are now: the changes, then the bottom half (the open diff, else the graph).
+  // The panel’s keyboard moves between changes and history.
   regions() {
     if (this.state !== "ready" && this.state !== "empty") return [];
-    return ["changes", ...(this.diffFile ? ["diff"] : this.state === "ready" ? ["graph"] : [])];
+    return ["changes", ...(this.state === "ready" ? ["graph"] : [])];
   }
 
   kbRegion() {
@@ -767,8 +797,8 @@ export class Graph {
     const m = e.modifiers ?? {};
     if (m.platform || m.control || m.alt) return; // chords stay Herdr's
     if (e.key === "escape") {
-      // Esc closes the dropdown, a file's diff, a commit's diff, the details, goes back to the Manygit list, then to the terminal.
-      if (this.picking) this.picking = false; else if (this.diffFile) this.closeFile(cx); else if (this.diff) this.diff = null;
+      // Esc closes the dropdown, the commit details, goes back to the Manygit list, then to the terminal.
+      if (this.picking) this.picking = false;
       else if (this.selected) { this.selected = null; this.details = null; } else if (this.opened) this.back(cx);
       else { this.region = null; this.keepRegion = false; K.backToTerminal(); }
       return done();
@@ -782,8 +812,7 @@ export class Graph {
     }
     this.region = region === "changes" ? "changes" : "bottom";
     if (region === "changes") this.changesKey(e, cx);
-    else if (region === "graph") this.graphKey(e, cx);
-    else this.diffKey(e, cx);
+    else this.graphKey(e, cx);
   }
 
   // The changes: ↑↓ move, ⏎ the file's diff (a header folds), Space / ← → fold, s u d as the
@@ -809,9 +838,8 @@ export class Graph {
     keys.m = () => { this.keepRegion = true; c.openMenu(this.menuAt("changes")); };
     K.navKey(e, cx, {
       count: items.length, index,
-      // With a diff open, it follows the cursor (as ↑/↓ stepped through the files before).
-      set: (i) => { if (i === index) return; const x = items[i]; this.cur.changes = { id: x.id, next: items[i + 1]?.id, index: i }; if (x.file && this.diffFile) this.openFile(x.file, x.group, cx); },
-      enter: item && (() => (item.file ? this.openFile(item.file, item.group, cx) : item.dir ? foldDir(item.dir) : fold(item.group))),
+      set: (i) => { if (i === index) return; const x = items[i]; this.cur.changes = { id: x.id, next: items[i + 1]?.id, index: i }; },
+      enter: item && (() => (item.file ? this.openFile(item.file, item.group) : item.dir ? foldDir(item.dir) : fold(item.group))),
       space: item && (() => (item.dir ? foldDir(item.dir) : fold(item.group))),
       left: item && (() => (item.dir ? foldDir(item.dir, true) : fold(item.group, true))),
       right: item && (() => (item.dir ? foldDir(item.dir, false) : fold(item.group, false))),
@@ -833,13 +861,6 @@ export class Graph {
       enter: () => (commit ? this.pick(commit, cx) : index >= 0 && this.loadMore(cx)),
       keys: commit ? { m: () => this.commitMenu(commit) } : {},
     });
-  }
-
-  // The open diff: ↑↓ step through the files, as before.
-  diffKey(e, cx) {
-    const order = this.changes.order(), d = this.diffFile;
-    const index = Math.max(0, order.findIndex((o) => o.file.path === d.path && o.group === d.group));
-    K.navKey(e, cx, { count: order.length, index, set: (i) => { if (i !== index) this.openFile(order[i].file, order[i].group, cx); } });
   }
 
   // ---- the divider
@@ -1132,21 +1153,7 @@ export class Graph {
     const commit = this.commits[this.index.get(this.selected)], d = this.details;
     if (!commit) return div();
     const top = h_flex().h(36).flex_none().pl(16).pr(8).gap(8).items_center().border_b(1).border_color(t.border);
-    const close = K.iconButton(t, "graph-details-close", "x", (_e, cx) => { this.selected = null; this.details = null; this.diff = null; cx.notify(); }, { tip: "Close (Esc)", size: 12 }).size(22);
-    if (this.diff) {
-      const rows = this.diff.rows;
-      return v_flex().flex_none().h(this.detailsHeight()).border_t(1).border_color(t.border)
-        .child(top.child(h_flex().id("graph-diff-back").h(22).px(6).gap(4).flex_none().items_center().rounded(6).text_color(t.muted).cursor_pointer()
-            .hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("Back to the files (Esc)").accessibility_label("Back to the files")
-            .on_click((_e, cx) => { this.diff = null; cx.notify(); }).child(svg(icon("back")).size(12).flex_none()).child("Files"))
-          .child(div().flex_1().min_w(0).truncate().font_family(mono).text_color(t.foreground).child(this.diff.path)).child(close))
-        .child(div().flex_1().min_h(0).relative().font_family(mono).text_size(11)
-          .when(!rows, (e) => e.child(div().p(12).text_color(t.dim).child("Loading diff…")))
-          .when(Boolean(rows), (e) => e.child(div().id(`${this.diffId}-x`).size_full().overflow_x_scrollbar()
-              .child(div().w_full().min_w(this.diff.width).h_full().child(v_virtual_list(this.diffId, rows.length, DIFF_ROW, (i) => String(i),
-                (range) => rows.slice(range.start, range.end).map((r) => this.diffRow(r, t))).size_full())))
-            .child(Scrollbar.vertical(this.diffId).viewport_from_layout().absolute().inset_0())));
-    }
+    const close = K.iconButton(t, "graph-details-close", "x", (_e, cx) => { this.selected = null; this.details = null; cx.notify(); }, { tip: "Close (Esc)", size: 12 }).size(22);
     const title = h_flex().gap(8).items_center().child(svg(icon(commit.uncommitted ? "diff" : "commit")).size(12).flex_none())
       .when(Boolean(commit.uncommitted), (e) => e.child("Uncommitted changes"))
       .when(!commit.uncommitted, (e) => e.child("Commit").child(div().font_family(mono).text_size(K.SIZE.meta).text_color(t.dim).child(commit.hash.slice(0, 8))));
@@ -1163,6 +1170,9 @@ export class Graph {
       .child(meta("Author", commit.author))
       .child(meta("Date", `${stamp(commit.time)} · ${ago(commit.time)}`));
     if (!d) return pane(head.child(div().pt(8).text_size(K.SIZE.meta).text_color(t.dim).child(commit.uncommitted ? "Loading…" : "Loading files…")));
+    const tree = buildTree(d.files);
+    compactTree(tree);
+    const files = flattenTree(tree, commit.hash, this.commitFolders);
     const add = d.files.reduce((n, f) => n + f.add, 0), del = d.files.reduce((n, f) => n + f.del, 0);
     const lines = commit.uncommitted ? "" : d.message.split("\n").slice(1).join("\n").trim();
     return pane(head
@@ -1174,17 +1184,26 @@ export class Graph {
         .child(div().text_color(t.muted).child(count(d.files.length + d.more, "file")))
         .when(add > 0, (e) => e.child(div().text_color(t.ansi2).child(`+${add}`)))
         .when(del > 0, (e) => e.child(div().text_color(t.ansi1).child(`−${del}`))))
-      .children(d.files.map((f, i) => {
-        const parts = f.path.split("/"), name = parts.pop();
-        // The changes list's row: status letter in the gutter, name, folder dim, then the line counts.
-        const sc = f.status === "A" ? t.ansi2 : f.status === "D" || f.status === "U" ? t.ansi1 : t.ansi3;
-        return h_flex().id(`gf-${i}`).h(28).mx(-8).flex_none().px(8).gap(8).items_center().rounded(8).cursor_pointer().hover((s) => s.bg(t.hover))
-          .accessibility_label(`Show the diff of ${f.path}`)
-          .on_click((_e, cx) => this.openDiff(commit, f, cx))
-          .child(div().w(16).flex_none().text_center().text_size(K.SIZE.meta).font_semibold().text_color(sc).child(f.status))
-          .child(h_flex().flex_1().min_w(0).gap(8).items_center()
-            .child(div().flex_none().max_w_full().truncate().font_medium().child(name))
-            .child(div().flex_1().min_w(0).truncate().text_size(K.SIZE.meta).text_color(t.dim).child(parts.join("/"))))
+      .children(files.map((row, i) => {
+        const indent = Math.min(row.depth * 14, 84);
+        const line = h_flex().id(`gf-${i}`).h(28).mx(-8).flex_none().pl(8 + indent).pr(8).gap(8)
+          .items_center().rounded(8).cursor_pointer().hover((s) => s.bg(t.hover));
+        if (row.type === "dir") {
+          return line.accessibility_label(`${row.collapsed ? "Expand" : "Collapse"} ${row.path}`)
+            .on_click((_e, cx) => {
+              if (row.collapsed) this.commitFolders.delete(row.key);
+              else this.commitFolders.add(row.key);
+              cx.notify();
+            })
+            .child(svg(K.ICON(row.collapsed ? "chevron-right" : "chevron-down")).size(12).flex_none().text_color(t.dim))
+            .child(svg(icon("folder")).size(13).flex_none().text_color(t.muted))
+            .child(div().min_w(0).truncate().child(row.name));
+        }
+        const f = row.file;
+        return line.accessibility_label(`Open the diff of ${f.path} in a tab`)
+          .on_click(() => this.openDiff(commit, f))
+          .child(div().w(16).flex_none().text_center().text_size(K.SIZE.meta).font_semibold().text_color(statusColor(t, f.status)).child(f.status))
+          .child(div().flex_1().min_w(0).truncate().font_medium().child(row.name))
           .when(f.add > 0, (e) => e.child(div().flex_none().text_size(K.SIZE.micro).text_color(t.ansi2).child(`+${f.add}`)))
           .when(f.del > 0, (e) => e.child(div().flex_none().text_size(K.SIZE.micro).text_color(t.ansi1).child(`−${f.del}`)));
       }))
@@ -1197,7 +1216,7 @@ export class Graph {
     return Math.round(Math.max(120, Math.min(320, bottom - 34 - 24 - 48)));
   }
 
-  // The bottom half while a file is open: its diff, with hunk buttons on each @@ row.
+  // The workspace diff, with hunk buttons on each @@ row.
   filePane(t, mono) {
     const d = this.diffFile, fd = this.fileDiff, rows = fd?.rows, id = `${this.diffId}-file`;
     const labels = fd?.hunks ? this.hunkButtons() : [];
@@ -1215,7 +1234,12 @@ export class Graph {
         .child(K.tag(t, d.group === "staged" ? "Staged" : "Changes"))
         .child(div().flex_none().max_w_full().truncate().font_family(mono).font_medium().text_color(t.foreground).child(d.path.slice(slash + 1)))
         .child(div().flex_1().min_w(0).truncate().font_family(mono).text_color(t.dim).child(slash >= 0 ? d.path.slice(0, slash) : ""))
-        .child(K.iconButton(t, "git-file-close", "x", (_e, cx) => this.closeFile(cx), { tip: "Close the diff (Esc)", size: 12 }).size(22)))
+        .child(K.button(t, "git-full-file", this.fullFile ? "Diff only" : "Full file", (_e, cx) => {
+          this.fullFile = !this.fullFile;
+          this.fileDiff = null;
+          this.loadFileDiff(cx);
+          cx.notify();
+        }, { small: true, tip: this.fullFile ? "Show diff hunks and hunk actions" : "Show the whole file with changes highlighted" })))
       .child(div().flex_1().min_h(0).relative().font_family(mono).text_size(11)
         .when(!rows, (e) => e.child(div().p(12).text_color(t.dim).child("Loading diff…")))
         .when(Boolean(rows), (e) => e.child(div().id(`${id}-x`).size_full().overflow_x_scrollbar()
@@ -1226,10 +1250,10 @@ export class Graph {
           .child(Scrollbar.vertical(id).viewport_from_layout().absolute().inset_0())));
   }
 
-  // Top: the changes; a divider to drag; bottom: the history, or the open file's diff.
+  // The changes and history share a draggable divider.
   body(t, mono) {
     const ready = this.state === "ready";
-    const collapsed = Boolean(this.graphCollapsed) && !this.diffFile;
+    const collapsed = Boolean(this.graphCollapsed);
     return v_flex().id(`${this.listId}-body`).flex_1().min_h(0).text_size(K.SIZE.body)
       .on_size_change((size, cx) => { const h = size.height / this.unit(); if (h !== this.bodyH) { this.bodyH = h; cx.notify(); } })
       .child(
@@ -1247,11 +1271,10 @@ export class Graph {
       .child(v_flex().min_h(0)
         .when(!collapsed, (e) => e.flex_1())
         .when(collapsed, (e) => e.flex_none().border_t(1).border_color(t.border))
-        .when(Boolean(this.diffFile), (e) => e.child(this.filePane(t, mono)))
-        .when(!this.diffFile && collapsed, (e) => e.child(this.toolbar(t, true)))
-        .when(!this.diffFile && !collapsed && ready, (e) => e.child(this.toolbar(t, false)).child(this.columns(t, this.graphWidth())).child(this.list(t, mono))
+        .when(collapsed, (e) => e.child(this.toolbar(t, true)))
+        .when(!collapsed && ready, (e) => e.child(this.toolbar(t, false)).child(this.columns(t, this.graphWidth())).child(this.list(t, mono))
           .when(Boolean(this.selected), (el) => el.child(this.detailsPane(t, mono))))
-        .when(!this.diffFile && !collapsed && !ready, (e) => e.child(this.empty(t))));
+        .when(!collapsed && !ready, (e) => e.child(this.empty(t))));
   }
 
   diffRow({ kind, number, text }, t) {
@@ -1275,6 +1298,14 @@ export class Graph {
   }
 
   render(cx) {
+    if (this.diffFile) {
+      const changed = shared("git-graph.changed"), tab = focused()?.tab;
+      if (changed !== this.seenChange || (this.machine && tab && tab !== this.seenWhere && this.seenWhere !== undefined)) this.refresh(cx);
+      this.seenChange = changed; this.seenWhere = tab;
+      const t = theme(), mono = settings().font_family ?? "JetBrains Mono";
+      const ready = this.state === "ready" || this.state === "empty";
+      return K.panel(t, this.diffId).child(ready ? this.filePane(t, mono) : this.empty(t));
+    }
     if (K.panelFocusAsked(this, "git")) cx.timer.after(0, (cx) => { this.focusIn(); cx.notify(); }); // tabs-crew's ⌘G; focus() can't run during render
     if (this.key() !== this.context) this.refresh(cx);
     const changed = shared("git-graph.changed");
@@ -1349,7 +1380,7 @@ export class Graph {
     this.kbView = { on, region };
     if (!on) return this.kbView;
     const [, bottom] = this.regions();
-    const inner = Boolean(this.picking || this.diffFile || this.diff || this.selected || this.opened);
+    const inner = Boolean(this.picking || this.selected || this.opened);
     const other = region === "changes" ? bottom : region ? "changes" : null;
     return { ...this.kbView, hints: hintsFor({ typing, region, item: region === "changes" ? items[this.cur.changes.index] : undefined, other, inner }) };
   }
