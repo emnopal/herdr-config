@@ -5,7 +5,7 @@
 // this mod never reads a token. Everything below main.js is pure and tested.
 import { View, div, image, svg } from "gpui-kit";
 import { HoverCard, h_flex, v_flex } from "gpui-base";
-import { exec, focused, theme, props, shared, setShared, appHome } from "herdr";
+import { exec, focused, theme, props, shared, setShared, appHome, checking } from "herdr";
 import { PROVIDERS } from "./providers/index.js";
 import { barModel, cardModel, chooseDensity, panelOnEnter } from "./lib/view.js";
 import { effectivePrefs, isOnBar, isShown, toggleOnBar, toggleProvider, toggleShowBars, toggleShowRemaining, toggleShowResetTime, toggleWindow } from "./lib/prefs.js";
@@ -63,6 +63,7 @@ export default class UsageLimits extends View {
     this.lastFetch = {};   // providerId → epoch s of last attempt
     this.busy = {};        // providerId → fetch in flight
     this.seenRefresh = shared(KEY_REFRESH) ?? 0;
+    if (checking()) return;
     this.tick(cx, true);
     cx.timer.every(60 * 1000, (cx) => this.tick(cx, false));
   }
@@ -86,7 +87,7 @@ export default class UsageLimits extends View {
       let next;
       const prev = states()[p.id] ?? { report: null, lastGood: null, installed: null };
       try {
-        const r = await exec("sh", [`${appHome()}/mods/${MOD}/${p.helper}`]);
+        const r = await exec("node", [`${appHome()}/mods/${MOD}/helpers/collect.cjs`, p.id], { timeout: 25000 });
         next = r.code === 127 ? nextState(prev, null, false) : nextState(prev, p.parse(r.stdout, now()), true);
       } catch (e) {
         next = { ...prev, report: { status: "error", message: String(e?.message ?? e), plan: null, observedAt: now(), source: p.helper, windows: [] } };
@@ -115,9 +116,9 @@ export default class UsageLimits extends View {
         const app = AGENTS[info.status?.app];
         const pid = info.foreground?.pid;
         if (app && pid) {
-          const r = await exec("sh", [`${appHome()}/mods/${MOD}/helpers/session.sh`, app, String(pid)]);
+          const r = await exec("node", [`${appHome()}/mods/${MOD}/helpers/session.cjs`, app, String(pid)], { timeout: 8000 });
           const data = r.code === 0 ? parseSession(r.stdout, app) : null;
-          if (data) next = { data, title: (info.cwd ?? "").split("/").pop() };
+          if (data) next = { data, title: (info.cwd ?? "").split(/[\\/]/).pop() };
         }
       } catch {
         next = null;

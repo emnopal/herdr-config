@@ -8,7 +8,7 @@ The OLED palette uses black terminals and canvas, near-black chrome, readable gr
 
 ## Install on another machine
 
-Requires Herdr, macOS, Git, Node, and authenticated `gh` for GitHub panels. Optional Orca integrations require their respective CLIs. Back up any existing folders with matching names before copying.
+Requires Herdr, Git, Node, and authenticated `gh` for GitHub panels. Optional Orca integrations require their respective CLIs. Back up any existing folders with matching names before copying.
 
 1. Copy `mods/`, `layouts/`, and `themes/` into `~/.config/herdr-app/`, preserving their structure. These folders include third-party dependencies; review existing copies before replacing them.
 2. Merge the `layout:orca-personal` and `layout:orca-personal-insights` sections from `keys.json` into your app’s `keys.json`, preserving other bindings.
@@ -68,3 +68,13 @@ The Automations CLI and login scheduler remain installed and running with an emp
 ## Toolbar and sidebar
 
 Detailed Git Graph and Insights now open from the left sidebar. Insights uses the plugin’s original toolbar view, moved into the sidebar without changing its code. PRs and Issues buttons are hidden from the top bar; their plugins and panel blocks remain installed, and the sidebar Issues link still works. The top bar shows Files, Git Controls and Search.
+
+## AI usage on Windows, Linux, and macOS
+
+The usage strip uses Node.js (18+) and the locally authenticated `claude`, `codex`, and `agy` CLIs on all three platforms. Put Node and the CLIs on the PATH visible to Herdr, then restart Herdr after changing PATH. Windows native executables and standard npm CLI shims are supported. Set `HERDR_USAGE_CLAUDE_BIN`, `HERDR_USAGE_CODEX_BIN`, or `HERDR_USAGE_AGY_BIN` to override a CLI location. Install both `usage-limits` and `personal-usage` if using the older personal usage view.
+
+Quota requests read no credentials, send no model prompts, and leave authentication to the CLIs. Codex log fallback follows `CODEX_HOME`, handles spaces in paths, and remains labeled as a dated fallback. A successful Claude reply with no subscription limits is shown as unavailable.
+
+Focused-session details use PID mapping for Claude on Windows. Codex and Antigravity session details are omitted on Windows because reliable open-file inspection is unavailable; quota readings still work. On Linux/macOS the existing session helper needs `sh`, `awk`, `pgrep`, and `lsof`. Other bundled plugins can still have platform-specific requirements, including the helper binaries noted above.
+
+Verify collectors with `node --test tests/usage*.test.cjs` and `herdr-app check mods/usage-limits`.
