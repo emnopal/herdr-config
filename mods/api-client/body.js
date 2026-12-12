@@ -67,3 +67,11 @@ export function prettyXml(xml) {
 
 // curl -F wants a file path quoted when it holds , or ;
 export const formFile = (name, path) => `${name}=@"${path.replace(/(["\\])/g, "\\$1")}"`;
+
+// [flag, value] pairs as a curl --config file, so user values (tokens, passwords, bodies, URLs)
+// never appear in the process list. Quoted values take \\ \" \n \r \t escapes.
+const LONG = { "-H": "header", "-u": "user", "-F": "form" };
+export function curlConfig(pairs) {
+  const q = (v) => `"${String(v).replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\n/g, "\\n").replace(/\r/g, "\\r").replace(/\t/g, "\\t")}"`;
+  return pairs.map(([flag, value]) => `${LONG[flag] ?? flag.replace(/^--/, "")} = ${q(value)}`).join("\n") + "\n";
+}

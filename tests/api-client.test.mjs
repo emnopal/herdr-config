@@ -32,4 +32,6 @@ assert.equal(body.xmlRpcCall("a.b", [1, "x<y", true, null, 1.5, [2], { k: "v" }]
   "<param><value><struct><member><name>k</name><value><string>v</string></value></member></struct></value></param></params></methodCall>");
 assert.deepEqual(JSON.parse(body.graphqlBody("{ me { id } }", { a: 1 })), { query: "{ me { id } }", variables: { a: 1 } });
 assert.equal(body.formFile("f", '/tmp/a,"b".txt'), 'f=@"/tmp/a,\\"b\\".txt"');
+assert.equal(body.curlConfig([["-H", 'A: "x"'], ["-u", "u:p"], ["--data-binary", "a\\b\nc"], ["--url", "http://h/"]]),
+  'header = "A: \\"x\\""\nuser = "u:p"\ndata-binary = "a\\\\b\\nc"\nurl = "http://h/"\n');
 console.log("api-client ok");

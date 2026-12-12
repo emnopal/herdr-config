@@ -6,8 +6,8 @@
 // Keys: cmd-enter sends from anywhere in the tab; every control takes Tab focus and Enter/Space.
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, EditorState, Editor } from "gpui-base";
-import { theme, exec, shared, setShared, settings, pickFiles } from "herdr";
-import { BODY_MODES, LANGUAGE, CONTENT_TYPE, prettyJson, prettyXml, jsonOf, xmlRpcCall, jsonRpcCall, graphqlBody, formFile } from "./body.js";
+import { theme, exec, shared, setShared, settings, pickFiles, writeTextFile } from "herdr";
+import { BODY_MODES, LANGUAGE, CONTENT_TYPE, prettyJson, prettyXml, jsonOf, xmlRpcCall, jsonRpcCall, graphqlBody, formFile, curlConfig } from "./body.js";
 
 const METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
 const AUTH_MODES = [["none", "No Auth"], ["bearer", "Bearer Token"], ["basic", "Basic Auth"]];
@@ -137,19 +137,30 @@ export default class ApiClient extends View {
     if (!url || this.busy) return;
     const args = ["-sS", "-i", "-X", this.method, "--max-time", "60", "-w", `${MARK}%{http_code} %{time_total} %{size_download}`];
     if (this.method === "HEAD") args.push("-I");
+    // Everything the user typed goes in a private config file, not argv (visible to ps).
+    const pairs = [];
     const headers = live(this.plain("headers"));
-    for (const h of headers) args.push("-H", `${h.key.trim()}: ${h.value}`);
-    if (this.authMode === "bearer" && this.token.value().trim()) args.push("-H", `Authorization: Bearer ${this.token.value().trim()}`);
-    if (this.authMode === "basic") args.push("-u", `${this.user.value()}:${this.pass.value()}`);
-    try { args.push(...this.bodyArgs()); } catch (e) { this.res = null; this.error = e.message; cx.notify(); return; }
+    for (const h of headers) pairs.push(["-H", `${h.key.trim()}: ${h.value}`]);
+    if (this.authMode === "bearer" && this.token.value().trim()) pairs.push(["-H", `Authorization: Bearer ${this.token.value().trim()}`]);
+    if (this.authMode === "basic") pairs.push(["-u", `${this.user.value()}:${this.pass.value()}`]);
+    try { const b = this.bodyArgs(); for (let i = 0; i < b.length; i += 2) pairs.push([b[i], b[i + 1]]); }
+    catch (e) { this.res = null; this.error = e.message; cx.notify(); return; }
     const type = CONTENT_TYPE[this.bodyMode];
-    if (type && !headers.some((h) => h.key.trim().toLowerCase() === "content-type")) args.push("-H", `Content-Type: ${type}`);
-    args.push("--", withQuery(url, this.plain("params")));
+    if (type && !headers.some((h) => h.key.trim().toLowerCase() === "content-type")) pairs.push(["-H", `Content-Type: ${type}`]);
+    pairs.push(["--url", withQuery(url, this.plain("params"))]);
     this.save();
     this.busy = true; this.error = ""; cx.notify();
     cx.spawn(async (cx) => {
       try {
-        const r = await exec("curl", args);
+        // mktemp -d makes a 0700 folder, so only this user can read the config inside it.
+        const dir = (await exec("mktemp", ["-d"])).stdout.trim();
+        if (!dir) throw new Error("Could not create a temporary folder for the request.");
+        const cfg = `${dir}/request.curl`;
+        let r;
+        try {
+          await writeTextFile(cfg, curlConfig(pairs), null);
+          r = await exec("curl", [...args, "--config", cfg]);
+        } finally { await exec("rm", ["-rf", dir]).catch(() => null); }
         if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim().replace(/^curl: \(\d+\) /, ""));
         this.res = parse(r.stdout);
         this.resTab = "body";
