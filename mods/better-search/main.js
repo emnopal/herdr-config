@@ -1,10 +1,6 @@
-// Better Search: one popup that finds anything. With nothing typed, every open tab on every
-// machine, the ones that need you first, opened on the tab you were in before. A leading @
-// narrows it to agents, > to Herdr's commands, / to files in this space, ~ to spaces, ? to
-// what agents printed, # to pull requests, $ to Linear issues. Enter goes there or runs it;
-// Shift+Enter peeks at an agent; Cmd+Enter hands an agent a message, or a file; Tab shows all
-// of a section. Esc goes back, then closes.
-import { View, div, svg } from "gpui-kit";
+// Better Search: quick file open (`/` or Cmd+P), live project text grep (`%`), tabs, agents (`@`),
+// commands (`>`), spaces (`~`), agent output (`?`), PRs (`#`), and issues (`$`).
+import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, TextareaState, Textarea } from "gpui-base";
 import {
   agents, appHome, closeOverlay, commands, exec, focused, hc, keys, layout, layouts, panes, props,
@@ -13,69 +9,98 @@ import {
 import { loadSettings } from "./settings.js";
 import { ago, askOf, commandEntries, drill, githubRepo, message, PREFIXES, previous, reveal, search, visit } from "./model.js";
 
-// `key` is bound in keys.json by Better Config when it changes; the popup never reads it.
 const DEFAULT_SETTINGS = { key: "cmd-alt-p", files: { limit: 20000 } };
 const RECENT = "better-search.recent";
 const VIEWERS = "better-files.viewers";
-// Tabs you were in, newest first.
-// shortcut: only tabs you were in when Better Search opened, or picked in it; Herdr keeps no history.
 const VISITS = "better-search.visits";
-// History lines read above each agent's screen for " searches.
 const OUTPUT_LINES = 2000;
-// # asks GitHub and Linear once typing pauses this long.
 const WORK_PAUSE_MS = 400;
-const SHOWN = 10;
+const GREP_PAUSE_MS = 220;
+const SHOWN = 11;
 const ROW_H = 32;
 const HEAD_H = 26;
 const LIST_H = SHOWN * ROW_H;
-// The chips under the search box, one per prefix.
-const CHIPS = Object.entries(PREFIXES).map(([p, kind]) => [p, kind === "prs" ? "PRs" : kind]);
+const CHIPS = Object.entries(PREFIXES).map(([p, kind]) => [p, kind === "prs" ? "PRs" : kind === "grep" ? "text" : kind]);
+
+const EXT_ICONS = {
+  js: "javascript", mjs: "javascript", cjs: "javascript", jsx: "react",
+  ts: "typescript", mts: "typescript", cts: "typescript", tsx: "react_ts",
+  json: "json", jsonc: "json", md: "markdown", mdx: "mdx", markdown: "markdown",
+  py: "python", rs: "rust", go: "go", rb: "ruby", php: "php", java: "java",
+  kt: "kotlin", swift: "swift", c: "c", h: "h", cpp: "cpp", cc: "cpp", hpp: "hpp",
+  cs: "csharp", css: "css", scss: "sass", sass: "sass", less: "less", html: "html",
+  htm: "html", xml: "xml", svg: "svg", yml: "yaml", yaml: "yaml", toml: "toml",
+  sh: "console", bash: "console", zsh: "console", fish: "console", ps1: "powershell",
+  sql: "database", lua: "lua", zig: "zig", vue: "vue", svelte: "svelte",
+  csv: "table", tsv: "table", xlsx: "table", xlsm: "table", pdf: "pdf",
+  png: "image", jpg: "image", jpeg: "image", gif: "image", webp: "image",
+  lock: "lock", log: "log", zip: "zip", gz: "zip", tar: "zip",
+};
+
+function fileIconFor(relPath) {
+  const base = String(relPath ?? "").split("/").pop()?.toLowerCase() ?? "";
+  if (base === "dockerfile" || base.startsWith("dockerfile.")) return "mods/file-editor/icons/docker.svg";
+  if (base === "makefile" || base === "gnumakefile") return "mods/file-editor/icons/makefile.svg";
+  if (base === "go.mod" || base === "go.sum") return "mods/file-editor/icons/go-mod.svg";
+  if (base === ".gitignore" || base === ".gitattributes") return "mods/file-editor/icons/git.svg";
+  const dot = base.lastIndexOf(".");
+  const ext = dot >= 0 ? base.slice(dot + 1) : "";
+  return `mods/file-editor/icons/${EXT_ICONS[ext] ?? "document"}.svg`;
+}
 
 const exists = async (mod) => Boolean(await readTextFile(`${appHome()}/mods/${mod}/mod.json`).catch(() => null));
 
 export default class BetterSearch extends View {
   init(_props, cx) {
-    this.text = "";
-    this.at = null;
+    const requested = shared("better-search.mode");
+    const initialPrefix = requested?.prefix && Date.now() - (requested.at ?? 0) < 2000 ? String(requested.prefix) : "";
+    if (initialPrefix) setShared("better-search.mode", null);
+
+    this.text = initialPrefix;
+    this.at = initialPrefix ? 0 : null;
     this.scroll = 0;
     this.files = null;
+    this.gitMarks = {};
     this.problem = null;
-    this.compose = null; // { agent, name, file? }: the input holds a message for that agent.
-    this.attach = null; // { path, rel, root, on }: choosing an agent to hand this file to.
+    this.grep = null;
+    this.grepRunning = false;
+    this.grepError = null;
+    this.compose = null;
+    this.attach = null;
     this.machines = [];
-    this.asks = {}; // { address: question } for blocked agents, read from their screens.
-    this.output = null; // { address: text } once " is typed.
+    this.asks = {};
+    this.output = null;
     const here = focused()?.tab ?? null;
     setShared(VISITS, visit(shared(VISITS), here));
     const tabs = new Set(spaces().flatMap((s) => s.tabs.map((t) => t.id)));
     this.last = previous(shared(VISITS), here, (id) => tabs.has(id));
-    this.has = { files: false, config: false, pr: false, issue: false };
-    this.prs = null; // # results: null while asked, [...], or { error }.
+    this.has = { editor: true, files: false, config: false, pr: false, issue: false };
+    this.prs = null;
     this.issues = null;
     this.handle = cx.focus_handle();
-    this.input = InputState.new({ placeholder: "Search tabs, agents, files and commands" });
+    this.input = InputState.new({
+      placeholder: initialPrefix === "/" ? "Go to file in project (name, path, or file:line)" : "Search files, text (%), tabs, agents (@), and commands (>)",
+      value: initialPrefix,
+    });
     this.input.on("change", (_e, cx) => {
       this.text = this.input.value();
       this.at = this.firstPick();
       this.typed(cx);
       cx.notify();
     });
-    // Submit events carry the keys flat: `shift`, and `secondary` for Cmd.
     this.input.on("submit", (e, cx) => this.submit({ shift: e.shift, platform: e.secondary }, cx));
-    // The message to an agent can run to several lines: Enter adds one, Cmd+Enter sends.
     this.note = TextareaState.new({ placeholder: "Message" });
     this.note.set_auto_grow(3, 10);
     this.note.on("submit", (e, cx) => e.secondary && this.send(cx));
     this.input.focus();
+    cx.timer.after(80, () => this.input.focus());
     cx.timer.after(600, () => this.input.focus());
     cx.spawn(async (cx) => {
-      const [config, files] = await Promise.all(["better-config", "better-files"].map(exists));
-      // # needs the panels' helpers, which their installers build.
+      const [editor, config, files] = await Promise.all(["file-editor", "better-config", "better-files"].map(exists));
       const built = async (path) => (await exec("test", ["-x", `${appHome()}/mods/${path}`]).catch(() => null))?.code === 0;
-      // Branch Issue 3 asks Linear and GitHub through `herdr-issue`; Branch Issue 2 only Linear.
       const [pr, v3, v2] = await Promise.all([built("branch-pr/bin/herdr-pr"), built("branch-issue/bin/herdr-issue"), built("branch-issue/bin/herdr-linear")]);
       const issue = v3 ? "herdr-issue" : v2 ? "herdr-linear" : false;
-      this.has = { config, files, pr, issue };
+      this.has = { editor, config, files, pr, issue };
       try {
         const r = await hc(["machine", "ls", "--json"]);
         if (r.code === 0) this.machines = (JSON.parse(r.stdout).machines ?? []).filter((m) => m.state === "connected" && !m.temporary).map((m) => m.name);
@@ -95,39 +120,152 @@ export default class BetterSearch extends View {
       const { settings, problems } = await loadSettings("better-search", DEFAULT_SETTINGS);
       for (const p of problems) console.warn(`better-search mod.json settings: ${p}`);
       await this.readFiles(settings.files.limit);
+      if (this.text[0] === "/") this.at = this.firstPick();
+      if (this.text[0] === "%") this.askGrep(cx);
       cx.notify();
     });
   }
 
-  // Files in this space: its repository's tracked and untracked files, without ignored ones.
-  // shortcut: a folder outside git lists no files; walk it if people ask for that.
-  async readFiles(limit) {
+  resolveWorkspaceCwd() {
     const space = spaces().find((s) => s.active);
     const here = focused();
-    const cwd = (here?.space === space?.id && here?.cwd) || space?.folder || null;
-    const on = space?.machine ?? null;
+    const activeTab = here?.tab ?? space?.tabs?.find((t) => t.active)?.id;
+    const openEditor = activeTab && Object.values(shared("file-editor.openTabs") ?? {}).find((e) => e?.tabId === activeTab);
+    const tabIds = new Set((space?.tabs ?? []).map((t) => t.id));
+    const spaceTermCwd = panes().find((p) => tabIds.has(p.tab) && p.cwd && !p.mod)?.cwd;
+    const cwd = (here?.space === space?.id && here?.cwd) || openEditor?.root || spaceTermCwd || space?.folder || null;
+    return { cwd, on: space?.machine ?? null };
+  }
+
+  // Indexes files in the active project (git or non-git), preferring ripgrep, then git ls-files, then find.
+  async readFiles(limit) {
+    const { cwd, on } = this.resolveWorkspaceCwd();
+    if (!cwd) {
+      this.files = [];
+      this.problem = "Focus a project space to search its files.";
+      return;
+    }
     try {
-      const top = await exec("git", ["rev-parse", "--show-toplevel"], { cwd: cwd || undefined, on });
-      if (top.code !== 0) throw new Error("This space isn't in a git repository.");
-      const root = top.stdout.trim();
-      const ls = await exec("git", ["ls-files", "--cached", "--others", "--exclude-standard"], { cwd: root, on });
-      if (ls.code !== 0) throw new Error(ls.stderr.trim() || "git ls-files failed.");
+      const top = await exec("git", ["rev-parse", "--show-toplevel"], { cwd, on }).catch(() => null);
+      const isGit = top?.code === 0 && Boolean(top.stdout.trim());
+      const root = isGit ? top.stdout.trim() : cwd;
       this.root = { root, on };
-      this.files = [...new Set(ls.stdout.split("\n").filter(Boolean))].slice(0, Math.max(1, limit));
+
+      const [rg, statusRes] = await Promise.all([
+        exec("rg", ["--files", "--hidden", "-g", "!.git", "-g", "!node_modules"], { cwd: root, on }).catch(() => null),
+        isGit
+          ? exec("git", ["--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"], { cwd: root, on }).catch(() => null)
+          : Promise.resolve(null),
+      ]);
+
+      const marks = {};
+      if (statusRes?.code === 0) {
+        for (const entry of statusRes.stdout.split("\0").filter(Boolean)) {
+          const xy = entry.slice(0, 2);
+          const rel = entry.slice(3).trim();
+          marks[rel] = xy === "??" ? "U" : xy.includes("A") ? "A" : xy.includes("D") ? "D" : "M";
+        }
+      }
+      this.gitMarks = marks;
+
+      let list = null;
+      if (rg?.code === 0) {
+        list = rg.stdout.split(/\r?\n/).map((s) => s.replace(/^\.\//, "")).filter(Boolean);
+      } else if (isGit) {
+        const ls = await exec("git", ["ls-files", "--cached", "--others", "--exclude-standard"], { cwd: root, on });
+        if (ls.code === 0) list = ls.stdout.split(/\r?\n/).filter(Boolean);
+      }
+      if (!list) {
+        const found = await exec("find", [".", "-maxdepth", "6", "(", "-name", ".git", "-o", "-name", "node_modules", ")", "-prune", "-o", "-type", "f", "-print"], { cwd: root, on });
+        if (found.code !== 0) throw new Error(found.stderr.trim() || "Could not list files in this folder.");
+        list = found.stdout.split(/\r?\n/).map((s) => s.replace(/^\.\//, "")).filter(Boolean);
+      }
+      this.files = [...new Set(list)].slice(0, Math.max(1, limit));
+      this.problem = null;
     } catch (e) {
       this.files = [];
       this.problem = e.message;
     }
   }
 
-  // What a prefix reads once it's typed, however it got there.
   typed(cx) {
     if (this.text[0] === "?" && !this.output) this.readOutput(cx);
     if (this.text[0] === "#") this.askWork("prs", cx);
     if (this.text[0] === "$") this.askWork("issues", cx);
+    if (this.text[0] === "%") this.askGrep(cx);
   }
 
-  // Every agent's screen and recent history, read once, for " searches.
+  askGrep(cx) {
+    const token = (this.grepToken = (this.grepToken ?? 0) + 1);
+    const q = this.text.slice(1).trim();
+    if (q.length < 2) {
+      this.grep = [];
+      this.grepRunning = false;
+      this.grepError = null;
+      return;
+    }
+    this.grepRunning = true;
+    this.grepError = null;
+    cx.timer.after(GREP_PAUSE_MS, (timerCx) => {
+      if (token !== this.grepToken) return;
+      timerCx.spawn(async (asyncCx) => {
+        const root = this.root?.root ?? this.resolveWorkspaceCwd().cwd;
+        const on = this.root?.on ?? this.resolveWorkspaceCwd().on;
+        if (!root) {
+          this.grep = [];
+          this.grepRunning = false;
+          this.grepError = "No project folder active.";
+          asyncCx.notify();
+          return;
+        }
+        try {
+          let r = await exec(
+            "rg",
+            ["--vimgrep", "--no-heading", "--color=never", "--smart-case", "--fixed-strings", "--max-columns=240", "--max-count=15", "-g", "!.git", "-g", "!node_modules", "--", q],
+            { cwd: root, on }
+          ).catch(() => null);
+          let vimgrep = true;
+          if (!r || (r.code !== 0 && r.code !== 1)) {
+            vimgrep = false;
+            r = await exec(
+              "grep",
+              ["-rnIF", "--exclude-dir=.git", "--exclude-dir=node_modules", "--", q, "."],
+              { cwd: root, on }
+            );
+          }
+          if (token !== this.grepToken) return;
+          const matches = [];
+          if (r.code === 0 && r.stdout) {
+            for (const line of r.stdout.split(/\r?\n/)) {
+              if (!line) continue;
+              const m = vimgrep ? /^(.+?):(\d+):(\d+):(.*)$/.exec(line) : /^(?:\.\/)?(.+?):(\d+):(.*)$/.exec(line);
+              if (!m) continue;
+              matches.push({
+                path: m[1].replace(/^\.\//, ""),
+                line: Number(m[2]) || 1,
+                column: vimgrep ? Number(m[3]) || 1 : 1,
+                text: vimgrep ? m[4] : m[3],
+              });
+              if (matches.length >= 120) break;
+            }
+          }
+          this.grep = matches;
+          this.grepError = null;
+        } catch (err) {
+          if (token !== this.grepToken) return;
+          this.grep = [];
+          this.grepError = err?.message || String(err);
+        } finally {
+          if (token === this.grepToken) {
+            this.grepRunning = false;
+            this.at = this.firstPick();
+            asyncCx.notify();
+          }
+        }
+      });
+    });
+  }
+
   readOutput(cx) {
     this.output = {};
     this.outputReading = true;
@@ -141,8 +279,6 @@ export default class BetterSearch extends View {
     });
   }
 
-  // # and $ search through Branch PR's and Branch Issue's own helpers, so their GitHub login
-  // and Linear key are the ones used. Open ones while nothing's typed; any state for a search.
   askWork(kind, cx) {
     const token = (this.workToken = (this.workToken ?? 0) + 1);
     this[kind] = null;
@@ -180,7 +316,6 @@ export default class BetterSearch extends View {
       });
       const linear = { action: "list", scope: "all", state: q ? "all" : "active", team: "", search: q, cursor: "" };
       if (kind === "issues" && this.has.issue === "herdr-linear") fill("issues", () => ask("branch-issue", "herdr-linear", linear));
-      // Both trackers at once; one that isn't set up here just adds nothing.
       if (kind === "issues" && this.has.issue === "herdr-issue") fill("issues", async () => {
         const repo = await this.githubRepo();
         const tagged = (source, request) => ask("branch-issue", "herdr-issue", { source, ...request }).then((items) => items.map((i) => ({ ...i, source })));
@@ -194,8 +329,6 @@ export default class BetterSearch extends View {
     });
   }
 
-  // owner/name of this space's GitHub repository, from its upstream or origin remote.
-  // shortcut: Branch PR also follows the branch's tracking remote; add that if a fork misses.
   async githubRepo() {
     if (this.repo !== undefined) return this.repo;
     const space = spaces().find((s) => s.active);
@@ -209,16 +342,30 @@ export default class BetterSearch extends View {
     return (this.repo = null);
   }
 
-  // Shows a PR or issue in its panel: the panel opens it when it sees the ask in shared state.
-  // Without the panel in this layout, it opens in the browser.
   openWork(r, cx) {
     const mod = r.kind === "pr" ? "branch-pr" : "branch-issue";
     const steps = reveal(layout(), mod);
     if (!steps) return r.url && cx.open_url(r.url);
     const space = spaces().find((s) => s.active)?.id;
-    // `identifier` for Branch Issue 2 (Linear only), `ref` for Branch Issue 3.
     setShared(`${mod}.open`, r.kind === "pr" ? { space, number: r.number, repo: r.repo ?? this.repo ?? null, at: Date.now() } : { space, identifier: r.identifier, ref: r.ref, at: Date.now() });
     for (const [name, args] of steps) run(name, args);
+  }
+
+  fileMeta() {
+    const rootPath = this.root?.root;
+    const activeSpace = spaces().find((s) => s.active);
+    const activeTabIds = new Set((activeSpace?.tabs ?? []).map((t) => t.id));
+    const editorTabIds = new Set(panes().filter((p) => p.mod === "file-editor" && activeTabIds.has(p.tab)).map((p) => p.tab));
+    const openFiles = new Set();
+    for (const entry of Object.values(shared("file-editor.openTabs") ?? {})) {
+      if (entry?.root === rootPath && entry?.file && entry?.tabId && editorTabIds.has(entry.tabId)) {
+        openFiles.add(entry.file);
+      }
+    }
+    const recentFiles = (Array.isArray(shared("file-editor.recentFiles")) ? shared("file-editor.recentFiles") : [])
+      .filter((item) => item && (!rootPath || item.root === rootPath) && item.file)
+      .map((item) => item.file);
+    return { openFiles, recentFiles, gitMarks: this.gitMarks ?? {} };
   }
 
   data() {
@@ -241,7 +388,7 @@ export default class BetterSearch extends View {
     });
     return {
       spaces: spaces(), agents: agents(), machines: this.machines, teamOf, commands: this.entries, recent: shared(RECENT) ?? [],
-      files: this.files, asks: this.asks, last: this.last, output: this.output ?? {}, prs: this.prs, issues: this.issues,
+      files: this.files, fileMeta: this.fileMeta(), grep: this.grep, asks: this.asks, last: this.last, output: this.output ?? {}, prs: this.prs, issues: this.issues,
     };
   }
 
@@ -296,7 +443,7 @@ export default class BetterSearch extends View {
     }
     const hand = (mods.platform || this.attach) && r.agent;
     if (hand) return this.startCompose(r.agent, r.title, cx);
-    if (r.kind === "file" && mods.platform) {
+    if ((r.kind === "file" || r.kind === "grep") && mods.platform && this.root?.root) {
       this.attach = { ...this.root, path: `${this.root.root}/${r.path}`, rel: r.path };
       this.setText("@");
       return cx.notify();
@@ -311,7 +458,7 @@ export default class BetterSearch extends View {
     else if (r.kind === "space") run("space.select", { id: r.id });
     else if (r.kind === "new-space") run("space.new", { machine: r.machine ?? "" });
     else if (r.kind === "new-tab") run("tab.new");
-    else if (r.kind === "file") this.openFile(r.path);
+    else if (r.kind === "file" || r.kind === "grep") this.openFile(r.path, { line: r.line, column: r.column, split: Boolean(mods.shift) });
     else if (r.kind === "pr" || r.kind === "issue") this.openWork(r, cx);
     else if (r.kind === "command") {
       setShared(RECENT, [r.id, ...(shared(RECENT) ?? []).filter((id) => id !== r.id)].slice(0, 20));
@@ -319,12 +466,53 @@ export default class BetterSearch extends View {
     }
   }
 
-  // Opens a file the way Better Files does: its tab if it's open, else a kept tab of its own,
-  // registered so Better Files' sidebar and menus know it.
-  openFile(rel) {
-    const space = spaces().find((s) => s.active)?.id;
-    const file = { path: `${this.root.root}/${rel}`, root: this.root.root, on: this.root.on };
-    if (!space) return;
+  // Opens a project file in File Editor (reusing an open tab, jumping to `:line[:col]`, or splitting right on Shift+Enter).
+  openFile(rel, opts = {}) {
+    const activeSpace = spaces().find((s) => s.active);
+    const space = activeSpace?.id;
+    if (!space || !this.root?.root) return;
+    const root = this.root.root;
+    const on = this.root.on ?? null;
+    const fullPath = `${root}/${rel}`;
+
+    if (this.has.editor) {
+      const line = Number.isInteger(opts.line) && opts.line >= 1 ? opts.line : null;
+      const column = line && Number.isInteger(opts.column) && opts.column >= 1 ? opts.column : 1;
+      if (line) {
+        setShared("file-editor.pendingGoto", {
+          fileKey: fullPath,
+          line,
+          column,
+          timestamp: Date.now(),
+        });
+      }
+      const tabProps = { folder: root, file: rel };
+      if (on) tabProps.on = on;
+      if (line) tabProps.goto = { line, column };
+
+      if (opts.split && focused()?.pane) {
+        return run("pane.split", { direction: "right", pane: focused().pane, mod: "file-editor", props: tabProps });
+      }
+
+      const openTabs = shared("file-editor.openTabs") ?? {};
+      const entry = openTabs[fullPath];
+      const existing = entry?.tabId && activeSpace.tabs?.find((t) => t.id === entry.tabId && !t.settled);
+      if (existing && panes().some((p) => p.tab === existing.id && p.mod === "file-editor")) {
+        setShared("file-editor.openTabs", { ...openTabs, [fullPath]: { ...entry, preview: false } });
+        return run("tab.select", { id: existing.id });
+      }
+
+      const baseName = rel.split("/").pop();
+      const collision = activeSpace.tabs?.some((t) => t.name === baseName);
+      const tabName = collision && rel.includes("/") ? rel.split("/").slice(-2).join("/") : baseName;
+      setShared("file-editor.openTabs", {
+        ...openTabs,
+        [fullPath]: { root, file: rel, tabName, tabId: null, preview: false },
+      });
+      return run("tab.new", { space, name: tabName, mod: "file-editor", props: tabProps });
+    }
+
+    const file = { path: fullPath, root, on };
     if (!this.has.files) return run("terminal.open", { argv: ["less", file.path], folder: file.root });
     const entries = shared(VIEWERS) ?? {};
     const open = Object.values(entries).find((v) => v.space === space && v.file?.path === file.path && v.tab && panes().some((p) => p.tab === v.tab && p.mod === "better-files"));
@@ -347,7 +535,7 @@ export default class BetterSearch extends View {
         if (r.code !== 0) throw new Error(r.stderr.trim() || "The message didn't reach the agent.");
         this.close();
       } catch (e) {
-        this.error = e.message; // The box stays open, so nothing typed is lost.
+        this.error = e.message;
       } finally {
         this.sending = false;
         cx.notify();
@@ -374,7 +562,7 @@ export default class BetterSearch extends View {
 
   key(t, k) {
     const parts = k.endsWith("--") ? [...k.slice(0, -2).split("-"), "-"] : k.split("-");
-    return h_flex().gap(3).flex_none().children(parts.map((p) => div().px(5).rounded(4).border_1().border_color(t.border).bg(t.raised).text_size(11).text_color(t.dim).child(p)));
+    return h_flex().gap(3).flex_none().children(parts.map((p) => div().px(5).rounded(4).border_1().border_color(t.border).bg(t.raised).text_size(11).text_color(t.muted).child(p)));
   }
 
   row(t, r, i, on) {
@@ -385,13 +573,13 @@ export default class BetterSearch extends View {
         .when(Boolean(r.more), (el) => el.child(div().font_normal().child(r.more)));
     }
     const plain = r.kind === "new-tab" || r.kind === "new-space";
+    const isFileRow = r.kind === "file" || r.kind === "grep";
     const since = ago(r.since, Date.now());
-    // Tabs say only what needs you; agents (`spell`) say every state.
     const words = { blocked: "needs you", done: "finished", working: "working", idle: "idle" };
     const state = r.status === "blocked" || r.status === "done" || (r.spell && r.status) ? [words[r.status], t[r.status] ?? t.dim] : null;
     const timed = since && (r.status === "blocked" || r.status === "done") && r.kind !== "output";
-    // A PR's or issue's own state: finished ones in `done`, dropped ones dim, the rest at work.
     const tone = !r.state ? null : /merged|done|complete/i.test(r.state) ? t.done : /closed|cancel|duplicate|draft|backlog/i.test(r.state) ? t.dim : t.working;
+    const markColor = r.mark === "A" || r.mark === "U" ? t.ansi2 : r.mark === "D" ? t.ansi1 : t.ansi3;
     return h_flex()
       .id(`bs-${i}`)
       .mx(6)
@@ -402,22 +590,40 @@ export default class BetterSearch extends View {
       .cursor_pointer()
       .text_size(12.8)
       .when(on, (el) => el.bg(t.selected))
-      .hover((s) => s.bg(t.hover))
+      .hover((s) => s.bg(on ? t.selected : t.hover))
       .on_click((e, cx) => this.go(r, e.modifiers ?? {}, cx))
-      .child(plain ? div().w(12).flex_none().text_color(t.muted).child("+") : r.kind === "command" || r.kind === "file" ? div().w(12).flex_none() : this.glyph(t, r.status))
+      .child(
+        plain
+          ? div().w(14).flex_none().text_color(t.muted).child("+")
+          : isFileRow
+            ? image(fileIconFor(r.path)).size(14).flex_none()
+            : r.kind === "command"
+              ? div().w(14).flex_none()
+              : this.glyph(t, r.status)
+      )
       .child(div().flex_shrink_1().min_w(0).child(this.title(t, r.title, r.hits, !plain && (on || r.kind !== "command"))))
-      // What runs in it, or what its agent asks, right after the name; the rest of the row is space.
-      .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(r.ask ? t.muted : t.dim).child(r.sub ?? ""))
-      .when(Boolean(r.last), (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).child("last")))
+      .child(
+        div()
+          .flex_1()
+          .min_w(0)
+          .truncate()
+          .text_size(11.5)
+          .child(
+            r.kind === "file" && r.dirHits?.length
+              ? this.title(t, r.sub ?? "", r.dirHits, false)
+              : div().truncate().text_color(r.ask || on ? t.muted : t.dim).child(r.sub ?? "")
+          )
+      )
+      .when(Boolean(r.line && r.kind === "file"), (el) => el.child(div().flex_none().text_size(11).text_color(t.accent).child(`:${r.line}${r.column ? `:${r.column}` : ""}`)))
+      .when(Boolean(r.mark), (el) => el.child(div().flex_none().text_size(11).font_semibold().text_color(markColor).child(r.mark)))
+      .when(Boolean(r.last), (el) => el.child(div().flex_none().text_size(11).text_color(on ? t.muted : t.dim).child("last")))
       .when(Boolean(state), (el) => el.child(div().flex_none().text_size(11).text_color(state[1]).child(timed ? `${state[0]} · ${since}` : state[0])))
       .when(Boolean(tone), (el) => el.child(div().flex_none().text_size(11).text_color(tone).child(r.state)))
-      .when(Boolean(r.detail), (el) => el.child(div().flex_none().max_w(240).truncate().text_size(11.5).text_color(t.dim).child(r.detail)))
+      .when(Boolean(r.detail), (el) => el.child(div().flex_none().max_w(220).truncate().text_size(11.5).text_color(on ? t.muted : t.dim).child(r.detail)))
       .when(Boolean(r.key), (el) => el.child(this.key(t, r.key)));
   }
 
   list(t, rows) {
-    // As Herdr's palette: each row at a fixed y, placed by its edges so rounding can't drift,
-    // and scrolled only as far as keeps the selected row (and the title above it) in view.
     const tops = [];
     let y = 0;
     for (const r of rows) {
@@ -455,8 +661,13 @@ export default class BetterSearch extends View {
     const kind = PREFIXES[this.text[0]];
     const q = this.text.slice(1).trim();
     const say =
-      kind === "files" && this.files === null ? "Reading files…"
+      kind === "files" && this.files === null ? "Indexing project files…"
       : kind === "files" && this.problem ? this.problem
+      : kind === "files" ? `No project files match "${q}".`
+      : kind === "grep" && q.length < 2 ? "Type 2+ characters to search text across project files."
+      : kind === "grep" && this.grepRunning ? "Searching text across project files…"
+      : kind === "grep" && this.grepError ? this.grepError
+      : kind === "grep" ? `No text matches "${q}" in this project.`
       : kind === "output" && this.outputReading ? "Reading what agents printed…"
       : kind === "prs" && !this.has.pr ? "Install Branch PR, with its helper, to search pull requests."
       : kind === "issues" && !this.has.issue ? "Install Branch Issue, with its helper, to search Linear issues."
@@ -473,7 +684,7 @@ export default class BetterSearch extends View {
     for (let n = 0; n < Math.abs(step); n++) {
       let j = i + Math.sign(step);
       while (rows[j]?.kind === "head") j += Math.sign(step);
-      if (!rows[j]) break; // Stops at the ends: wrapping jumps out of sight.
+      if (!rows[j]) break;
       i = j;
     }
     this.at = i;
@@ -482,7 +693,6 @@ export default class BetterSearch extends View {
   render() {
     const t = theme();
     const rows = this.compose ? [] : this.rows();
-    // Opens on the tab you were in before, so Enter goes back; else where you are.
     if (this.at === null) {
       const back = rows.findIndex((r) => r.kind === "tab" && r.last);
       this.at = back >= 0 ? back : Math.max(0, rows.findIndex((r) => r.kind === "tab" && r.here), this.firstPick());
@@ -501,7 +711,7 @@ export default class BetterSearch extends View {
       .on_key_down((e, cx) => {
         const k = e.key;
         if (k === "escape") this.back(cx);
-        else if (this.compose) return; // The textarea's own arrows and pages.
+        else if (this.compose) return;
         else if (k === "down") this.move(rows, 1);
         else if (k === "up") this.move(rows, -1);
         else if (k === "pagedown") this.move(rows, SHOWN);
@@ -536,11 +746,9 @@ export default class BetterSearch extends View {
         .child(div().flex_none().child(right)));
   }
 
-  // One chip per prefix: the one typed is lit, and a click types it (or clears it).
   chips(t) {
     const on = this.text[0];
     return h_flex().flex_wrap().gap(6).children(CHIPS.map(([p, label]) =>
-      // Drawn like Herdr's Settings sections: no frame, `raised` when chosen or pointed at.
       h_flex().id(`bs-chip-${label}`).gap(5).px(8).py(3).items_center().rounded(6).cursor_pointer()
         .bg(p === on ? t.raised : "#00000000")
         .hover((s) => s.bg(t.raised))
@@ -554,12 +762,11 @@ export default class BetterSearch extends View {
     ));
   }
 
-  // The footer: what the selected row can do.
   hints(rows) {
     const r = rows[this.at];
     const does = !r || r.kind === "head" ? []
       : r.kind === "command" ? ["↵ run"]
-      : r.kind === "file" ? ["↵ open", "⌘↵ hand to agent"]
+      : r.kind === "file" || r.kind === "grep" ? [r.line ? `↵ open :${r.line}` : "↵ edit", "⇧↵ split right", "⌘↵ hand to agent"]
       : r.kind === "pr" || r.kind === "issue" ? ["↵ open in its panel", "⌘↵ open link"]
       : r.agent ? ["↵ go", "⇧↵ peek", "⌘↵ message"]
       : ["↵ go"];

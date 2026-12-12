@@ -82,6 +82,69 @@ export function resolveAbsolutePath(root, relativePath) {
   return cleanRel ? `${cleanRoot}/${cleanRel}` : cleanRoot;
 }
 
+const GIT_CHANGES = {
+  A: "Added", C: "Copied", D: "Deleted", M: "Modified", R: "Renamed", T: "Type changed",
+};
+const GIT_CONFLICTS = new Set(["DD", "AU", "UD", "UA", "DU", "AA", "UU"]);
+
+/** Reads porcelain v1 -z paths relative to the Explorer root, including nested workspaces. */
+export function parseExplorerGitStatus(stdout, prefix, limit) {
+  const marks = Object.create(null);
+  // Folder -> most severe change inside it (conflict > modified > added), as VS Code tints folders.
+  const folders = new Map();
+  const rank = { added: 1, modified: 2, conflict: 3 };
+  const ignored = new Set();
+  const records = stdout.split("\0");
+  let count = 0;
+  for (let i = 0; i < records.length && count < limit; i++) {
+    const entry = records[i];
+    if (entry.length < 4) continue;
+    const xy = entry.slice(0, 2);
+    const [index, worktree] = xy;
+    const repoPath = entry.slice(3);
+    const renamed = xy.includes("R") || xy.includes("C");
+    const source = renamed ? records[++i] : null;
+    if (!repoPath.startsWith(prefix)) continue;
+    if (xy === "!!") {
+      // Ignored folders come back once, with a trailing slash; their contents are implied.
+      ignored.add(repoPath.slice(prefix.length).replace(/\/$/, ""));
+      continue;
+    }
+    const path = repoPath.slice(prefix.length);
+    const staged = GIT_CHANGES[index];
+    const unstaged = GIT_CHANGES[worktree];
+    let badge;
+    if (xy === "??") badge = { text: "U", kind: "added", label: "Untracked" };
+    else if (GIT_CONFLICTS.has(xy)) badge = { text: "!", kind: "conflict", label: "Merge conflict" };
+    else if (staged || unstaged) {
+      const status = worktree === " " ? index : worktree;
+      const label = [staged && `Staged: ${staged}`, unstaged && `Working tree: ${unstaged}`].filter(Boolean).join(" · ");
+      badge = {
+        text: status,
+        kind: status === "D" ? "conflict" : "MT".includes(status) ? "modified" : "added",
+        label: source ? `${label} (from ${source})` : label,
+      };
+    }
+    if (!badge) continue;
+    marks[path] = badge;
+    count++;
+    for (let slash = path.lastIndexOf("/"); slash > 0; slash = path.lastIndexOf("/", slash - 1)) {
+      const folder = path.slice(0, slash);
+      if ((rank[folders.get(folder)] ?? 0) < rank[badge.kind]) folders.set(folder, badge.kind);
+    }
+  }
+  return { marks, folders, ignored };
+}
+
+/** True when `path` or one of its parent folders is gitignored. */
+export function isGitIgnored(ignored, path) {
+  if (!ignored?.size) return false;
+  for (let at = path.length; at > 0; at = path.lastIndexOf("/", at - 1)) {
+    if (ignored.has(path.slice(0, at))) return true;
+  }
+  return false;
+}
+
 /**
  * Language mapping table for EditorState syntax highlighting.
  * @type {Record<string, { language: string, label: string }>}

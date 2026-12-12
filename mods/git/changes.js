@@ -1,14 +1,13 @@
-// The panel's top half, VS Code's Source Control: the commit box and the
-// Staged Changes / Changes groups, plus the header's sync button and its menu.
-// The data (groups, upstream counts, operation, stashes) is read by the Graph
-// that owns this; a row's click opens its diff in a workspace tab.
+// The panel's top half, VS Code's Source Control: the multiline commit box (with Amend, Stash
+// pill, and changed-file filter) and the Staged Changes / Changes groups, plus the header's sync
+// button and its menu.
 import { div, svg } from "gpui-kit";
-import { v_flex, h_flex, InputState, Input } from "gpui-base";
+import { v_flex, h_flex, InputState, Input, TextareaState, Textarea } from "gpui-base";
 import { notify, openOverlay, readTextFile } from "herdr";
 import { exec } from "./kit.js";
 import { READ, menuHeight, hasConflictMarkers } from "./git.js";
-import { syncPlan, commitValues, parseAheadBehind } from "./scm.js";
-import { perform, openDialog } from "./act.js";
+import { syncPlan, commitValues, parseAheadBehind, filterChangedFiles } from "./scm.js";
+import { perform, openDialog, openFileInEditor } from "./act.js";
 import { icon } from "./menu.js";
 import * as K from "./kit.js";
 import { MAX_ROWS, discardOf } from "./cursor.js";
@@ -78,13 +77,20 @@ export class Changes {
 
   init(cx) {
     this.message = ""; this.typing = false; this.hover = null; this.collapsed = { staged: false, changes: false };
+    this.amend = false; this.amendPrefilled = null;
+    this.filterOpen = false; this.filterText = ""; this.filtering = false;
     this.treeView = localStorage.getItem("git.viewMode") !== "list";
     this.collapsedFolders = new Set();
-    this.input = InputState.new({ placeholder: "Message (⌘⏎)" });
+    this.input = TextareaState.new({ placeholder: "Commit message (⌘⏎ commit, ⏎ new line)" });
+    this.input.set_auto_grow(1, 5);
     this.input.on("change", (_e, cx) => { this.message = this.input.value(); cx.notify(); });
-    this.input.on("submit", (_e, cx) => this.commit(cx));
+    this.input.on("submit", (e, cx) => { if (e?.secondary) this.commit(cx); });
     this.input.on("focus", (_e, cx) => { this.typing = true; cx.notify(); });
     this.input.on("blur", (_e, cx) => { this.typing = false; cx.notify(); });
+    this.filterInput = InputState.new({ placeholder: "Filter changed files…" });
+    this.filterInput.on("change", (_e, cx) => { this.filterText = this.filterInput.value(); cx.notify(); });
+    this.filterInput.on("focus", (_e, cx) => { this.filtering = true; cx.notify(); });
+    this.filterInput.on("blur", (_e, cx) => { this.filtering = false; cx.notify(); });
   }
 
   toggleViewMode(cx) {
@@ -93,17 +99,76 @@ export class Changes {
     cx.notify();
   }
 
-  // The commit message belongs to the repository it was typed in: showing
-  // another repository clears it (a folder that isn't one leaves it alone).
+  toggleFilter(cx, forceOpen = null) {
+    const next = forceOpen !== null ? forceOpen : !this.filterOpen;
+    this.filterOpen = next;
+    if (!next) {
+      this.filterText = "";
+      this.filterInput.set_value("");
+    } else {
+      this.filterInput.focus();
+      cx.timer?.after?.(20, () => this.filterInput?.focus());
+    }
+    cx.notify();
+  }
+
+  toggleAmend(cx) {
+    if (!this.g.head) return;
+    if (this.amend) {
+      this.amend = false;
+      if (this.amendPrefilled !== null && this.message.trim() === this.amendPrefilled.trim()) {
+        this.message = "";
+        this.input.set_value("");
+      }
+      this.amendPrefilled = null;
+      cx.notify();
+      return;
+    }
+    this.amend = true;
+    cx.notify();
+    if (!this.message.trim() && this.g.ctx) {
+      const ctx = this.g.ctx;
+      cx.spawn(async (asyncCx) => {
+        const r = await exec("git", [...READ, "log", "-1", "--format=%B", "HEAD"], { cwd: ctx.root, on: ctx.on }).catch(() => null);
+        const msg = r?.code === 0 ? r.stdout.trim() : "";
+        if (this.amend && !this.message.trim() && msg) {
+          this.message = msg;
+          this.amendPrefilled = msg;
+          this.input.set_value(msg);
+          this.input.focus();
+          asyncCx.notify();
+        }
+      });
+    }
+  }
+
+  // The commit message belongs to the repository it was typed in: showing another repository clears it.
   follow(root, on) {
     const key = root && `${on ?? ""}\0${root}`;
     if (!key || key === this.repo) return;
-    this.repo = key; this.message = ""; this.input.set_value("");
+    this.repo = key;
+    this.message = "";
+    this.amend = false;
+    this.amendPrefilled = null;
+    this.filterText = "";
+    this.input.set_value("");
+    this.filterInput?.set_value("");
+  }
+
+  filteredGroups() {
+    const { staged, changes, conflicts } = this.g.groups;
+    const q = this.filterText;
+    return {
+      staged: filterChangedFiles(staged, q),
+      changes: filterChangedFiles([...conflicts, ...changes], q),
+      totalStaged: staged.length,
+      totalChanges: conflicts.length + changes.length,
+    };
   }
 
   // All items as the keyboard/view walks them (headers, files, and directories if treeView).
   items() {
-    const { staged, changes, conflicts } = this.g.groups;
+    const { staged, changes } = this.filteredGroups();
     const out = [];
     const addGroup = (key, files) => {
       if (!files.length) return;
@@ -113,12 +178,9 @@ export class Changes {
         const tree = buildTree(files);
         compactTree(tree);
         const flattened = flattenTree(tree, key, this.collapsedFolders);
-        for (const item of flattened.slice(0, MAX_ROWS)) {
-          if (item.type === "dir") {
-            out.push({ id: `d:${item.key}`, group: key, dir: item });
-          } else {
-            out.push({ id: `f:${key}:${item.file.path}`, group: key, file: item.file });
-          }
+        for (const entry of flattened.slice(0, MAX_ROWS)) {
+          if (entry.type === "dir") out.push({ id: `d:${entry.key}`, group: key, dir: entry });
+          else out.push({ id: `f:${key}:${entry.file.path}`, group: key, file: entry.file });
         }
       } else {
         for (const file of files.slice(0, MAX_ROWS)) {
@@ -127,7 +189,7 @@ export class Changes {
       }
     };
     addGroup("staged", staged);
-    addGroup("changes", [...conflicts, ...changes]);
+    addGroup("changes", changes);
     return out;
   }
 
@@ -136,11 +198,10 @@ export class Changes {
     if (this.treeView) {
       return this.items().filter((x) => x.file).map((x) => ({ file: x.file, group: x.group }));
     }
-    const { staged, changes, conflicts } = this.g.groups;
-    return [...staged.map((file) => ({ file, group: "staged" })), ...[...conflicts, ...changes].map((file) => ({ file, group: "changes" }))];
+    const { staged, changes } = this.filteredGroups();
+    return [...staged.map((file) => ({ file, group: "staged" })), ...changes.map((file) => ({ file, group: "changes" }))];
   }
 
-  // A conflicted file's +: asks first, saying whether it still holds conflict markers.
   markResolved(file, cx) {
     const ctx = this.g.ctx;
     if (!ctx) return;
@@ -150,23 +211,57 @@ export class Changes {
     });
   }
 
-  // Asks first when the action has a dialog, else runs it; every copy refreshes after.
   act(action, cx) {
     const ctx = this.g.ctx;
     if (!ctx || openDialog(action, ctx)) return;
     cx.spawn(async (cx) => { await perform(action, {}, ctx); cx.notify(); });
   }
 
+  editInEditor(file) {
+    if (!this.g.root || file.status === "D") return;
+    openFileInEditor({ root: this.g.root, on: this.g.on, path: file.path });
+  }
+
+  openFileContextMenu(file, group) {
+    const ctx = this.g.ctx;
+    if (!ctx) return;
+    const sections = [
+      [
+        item("Open diff", "diff", { type: "openFileDiff", path: file.path, group }),
+        file.status !== "D" && item("Open file in editor", "mods/file-editor/file.svg", { type: "editFile", path: file.path }),
+      ],
+      [
+        group === "staged" && item("Unstage file", "minus", { type: "unstage", paths: [file.path] }),
+        group === "changes" && file.status !== "!" && item("Stage file", "plus", { type: "stage", paths: [file.path] }),
+        group === "changes" && file.status !== "!" && item(file.untracked ? "Delete untracked file…" : "Discard changes…", "discard", discardOf([file])),
+      ],
+      [
+        item("Copy relative path", "copy", { type: "copy", text: file.path }),
+        item("Copy full path", "copy", { type: "copy", text: `${ctx.root}/${file.path}` }),
+      ],
+    ].map((s) => s.filter(Boolean)).filter((s) => s.length);
+    const items = sections.flatMap((s, idx) => (idx ? [{ separator: true }, ...s] : s));
+    openOverlay({ mod: "git", kind: "popup", at: "pointer", width: 240, height: menuHeight(items), props: { role: "menu", items, ctx } });
+  }
+
+  commitValuesNow() {
+    return commitValues(this.g.groups, this.message, { amend: this.amend, hasHead: Boolean(this.g.head) });
+  }
+
   commit(cx) {
-    const g = this.g, values = commitValues(g.groups, this.message);
+    const g = this.g, values = this.commitValuesNow();
     if (!values || this.committing || !g.ctx) return;
     this.committing = true;
     const ctx = g.ctx;
     cx.spawn(async (cx) => {
-      // Through the commit action, so staging everything keeps its unmerged-files guard.
       const result = await perform({ type: "commit" }, values, ctx);
       this.committing = false;
-      if (result.ok) { this.input.set_value(""); this.message = ""; }
+      if (result.ok) {
+        this.amend = false;
+        this.amendPrefilled = null;
+        this.input.set_value("");
+        this.message = "";
+      }
       cx.notify();
     });
     cx.notify();
@@ -187,7 +282,6 @@ export class Changes {
     cx.spawn(async (cx) => {
       const result = await perform({ type: "sync" }, {}, ctx, { toast: false });
       if (!result.ok && !result.stale) {
-        // The pull fetched first: a refused fast-forward may be a divergence only now visible.
         const r = await exec("git", [...READ, "rev-list", "--left-right", "--count", "HEAD...@{upstream}"], { cwd: ctx.root, on: ctx.on }).catch(() => null);
         const { ahead, behind } = parseAheadBehind(r?.code === 0 ? r.stdout : "");
         if (ahead > 0 && behind > 0) openDialog({ type: "pullRebase", upstream: g.upstream }, { ...ctx, ahead, behind });
@@ -199,9 +293,31 @@ export class Changes {
     cx.notify();
   }
 
-  // Fetch, Pull, Push, Stash…, then each stash's Apply / Pop / Drop (the menu has no submenus).
+  stashMenuItems() {
+    const g = this.g, dirty = g.groups.staged.length + g.groups.changes.length + g.groups.conflicts.length > 0;
+    const sections = [
+      [dirty && item("Stash uncommitted changes…", "stash", { type: "stash" })],
+      g.stashes.slice(0, STASHES).flatMap((s) => {
+        const what = `${s.ref}${s.message ? `: ${s.message}` : ""}`, a = { ref: s.ref, hash: s.hash, message: s.message };
+        return [
+          item(`Pop ${what}`, "check", { type: "stashPop", ...a }),
+          item(`Apply ${what}`, "stash", { type: "stashApply", ...a }),
+          item(`Drop ${what}`, "trash", { type: "stashDrop", ...a }),
+        ];
+      }),
+    ].map((s) => s.filter(Boolean)).filter((s) => s.length);
+    return sections.flatMap((s, i) => (i ? [{ separator: true }, ...s] : s));
+  }
+
+  openStashMenu(at = "pointer") {
+    const ctx = this.g.ctx, items = ctx && this.stashMenuItems();
+    if (!items?.length) return;
+    openOverlay({ mod: "git", kind: "popup", at, width: 310, height: menuHeight(items), props: { role: "menu", items, ctx } });
+  }
+
   menuItems() {
-    const g = this.g, ctx = g.ctx, remote = ctx.remotes.length > 0, dirty = this.order().length > 0;
+    const g = this.g, ctx = g.ctx, remote = ctx.remotes.length > 0;
+    const dirty = g.groups.staged.length + g.groups.changes.length + g.groups.conflicts.length > 0;
     const sections = [
       [remote && item("Fetch", "refresh", { type: "fetch" }),
         g.upstream && ctx.current && item("Pull…", "fetch", { type: "pull", upstream: g.upstream }),
@@ -217,14 +333,12 @@ export class Changes {
     return sections.flatMap((s, i) => (i ? [{ separator: true }, ...s] : s));
   }
 
-  // at: where the keyboard opens it (else at the pointer).
   openMenu(at = "pointer") {
     const ctx = this.g.ctx, items = ctx && this.menuItems();
     if (!items?.length) return;
     openOverlay({ mod: "git", kind: "popup", at, width: 300, height: menuHeight(items), props: { role: "menu", items, ctx } });
   }
 
-  // A short text control (Continue, Abort): h 26, rounded 6, 11px, hover fill.
   textButton(id, text, tip, color, t, action) {
     return h_flex().id(id).h(26).px(6).flex_none().items_center().rounded(6).text_size(K.SIZE.meta).font_medium().cursor_pointer()
       .text_color(color).hover((s) => s.bg(t.hover)).tooltip(tip).accessibility_label(tip)
@@ -233,13 +347,11 @@ export class Changes {
       .child(text);
   }
 
-  // The header's right side: the operation in progress with Continue / Abort, else sync and its menu.
   syncButton(t) {
     const g = this.g, op = g.operation;
     if (op) {
       return h_flex().flex_none().gap(4).items_center()
         .child(div().pr(4).text_size(K.SIZE.meta).text_color(t.blocked).child(op === "rebase" ? "Rebasing…" : "Merging…"))
-        // Continue only once every conflicted file is marked resolved.
         .when(g.groups.conflicts.length === 0, (e) => e
           .child(this.textButton("git-continue", "Continue", `Continue the ${op}`, t.accent, t, (_e, cx) => this.act({ type: "continueOperation", op }, cx))))
         .child(this.textButton("git-abort", "Abort", `Abort the ${op}`, t.blocked, t, (_e, cx) => this.act({ type: "abortOperation", op }, cx)));
@@ -261,44 +373,123 @@ export class Changes {
       .child(K.iconButton(t, "git-sync-menu", "chevron-down", () => this.openMenu(), { tip: "More git actions", size: 12 }).w(20));
   }
 
-  // A row's hover action: a Crew icon button, 22px, that keeps the click from opening the row.
   rowButton(id, glyph, tip, t, action) {
     return K.iconButton(t, id, icon(glyph), (e, cx) => { cx.stop_propagation(); action(e, cx); }, { tip, size: 13 }).size(22);
   }
 
-  // The message field (Crew's field: h 32, rounded 8, accent while typing) and the commit button.
+  // Multiline commit box + action bar (Amend toggle, Stash pill, Filter toggle, and primary Commit/Amend button).
   commitBox(t) {
-    const values = commitValues(this.g.groups, this.message), ready = Boolean(values) && !this.committing;
-    return h_flex().flex_none().px(8).pt(8).pb(4).gap(8).items_center()
-      .child(div().id("git-commit-message").flex_1().min_w(0).h(32).px(10).flex().items_center().rounded(8).border_1()
+    const g = this.g;
+    const values = this.commitValuesNow(), ready = Boolean(values) && !this.committing;
+    const hasHead = Boolean(g.head);
+    const stashCount = g.stashes?.length ?? 0;
+    const dirty = g.groups.staged.length + g.groups.changes.length + g.groups.conflicts.length > 0;
+    const showFilter = this.filterOpen || Boolean(this.filterText.trim());
+    const buttonLabel = this.committing
+      ? (this.amend ? "Amending…" : "Committing…")
+      : this.amend
+        ? (values?.all ? "Amend all" : "Amend")
+        : (values?.all ? "Commit all" : "Commit");
+    const tip = this.amend
+      ? (values?.all ? "Stage all changes and amend last commit (⌘⏎)" : "Amend last commit (⌘⏎)")
+      : values?.all
+        ? "Stage everything and commit (⌘⏎)"
+        : values
+          ? "Commit the staged changes (⌘⏎)"
+          : this.message.trim()
+            ? "Nothing to commit"
+            : "Write a message to commit (⏎ adds body line, ⌘⏎ commits)";
+
+    return v_flex().flex_none().px(8).pt(8).pb(4).gap(6)
+      .child(div().id("git-commit-message").w_full().min_h(32).px(10).py(5).flex().items_center().rounded(8).border_1()
         .border_color(this.typing ? t.accent : t.input).bg(t.background).cursor_text()
         .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
         .on_key_down((e, cx) => { if (e.keystroke === "cmd-enter" || e.keystroke === "ctrl-enter") { this.commit(cx); cx.stop_propagation(); } })
-        .child(Input.new(this.input).h_full().w_full().text_size(K.SIZE.body).text_color(t.foreground)))
-      // Ready: the solid primary. Not ready: an outline in the field's hairline, not a faded slab (a 45% solid
-      // reads as a dead grey block on a see-through window). Rounded 8, h 32: the field's twin.
-      .child(h_flex().id("git-commit").h(32).px(12).flex_none().items_center().justify_center().rounded(8).border_1()
-        .text_size(K.SIZE.body).font_medium()
-        .when(ready, (e) => e.bg(t.solid).border_color(t.solid).text_color(t.solid_foreground).cursor_pointer()
-          .hover((s) => s.opacity(0.88)).on_click((_e, cx) => this.commit(cx)))
-        .when(!ready, (e) => e.border_color(t.border).text_color(this.committing ? t.muted : t.dim))
-        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-        .tooltip(values?.all ? "Stage everything and commit (⌘⏎)" : values ? "Commit the staged changes (⌘⏎)" : this.message.trim() ? "Nothing to commit" : "Write a message to commit")
-        .child(this.committing ? "Committing…" : values?.all ? "Commit all" : "Commit"));
+        .child(Textarea.new(this.input).w_full().text_size(K.SIZE.body).text_color(t.foreground)))
+      .child(h_flex().gap(6).items_center()
+        .child(h_flex().id("git-amend").h(24).px(7).gap(4).flex_none().items_center().rounded(5).border_1()
+          .border_color(this.amend ? t.accent : t.border)
+          .bg(this.amend ? t.selected : t.chrome)
+          .text_size(K.SIZE.meta)
+          .text_color(!hasHead ? t.dim : this.amend ? t.foreground : t.muted)
+          .when(hasHead, (e) => e.cursor_pointer().hover((s) => s.bg(this.amend ? t.selected : t.hover).text_color(t.foreground)).on_click((_e, cx) => this.toggleAmend(cx)))
+          .when(!hasHead, (e) => e.opacity(0.5))
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .tooltip(hasHead ? "Amend the last commit (prefills its message)" : "No commits to amend yet")
+          .accessibility_label("Amend last commit")
+          .child(svg(icon("commit")).size(11).flex_none().text_color(this.amend ? t.accent : t.dim))
+          .child("Amend"))
+        .when(stashCount > 0 || dirty, (el) =>
+          el.child(h_flex().id("git-stash-pill").h(24).px(7).gap(4).flex_none().items_center().rounded(5).border_1()
+            .border_color(stashCount > 0 ? t.accent + "66" : t.border)
+            .bg(stashCount > 0 ? t.selected : t.chrome)
+            .text_size(K.SIZE.meta)
+            .text_color(stashCount > 0 ? t.foreground : t.muted)
+            .cursor_pointer()
+            .hover((s) => s.bg(t.hover).text_color(t.foreground))
+            .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+            .on_click((_e, cx) => {
+              if (stashCount > 0) this.openStashMenu("pointer");
+              else this.act({ type: "stash" }, cx);
+            })
+            .tooltip(stashCount > 0 ? `${stashCount} saved stash${stashCount === 1 ? "" : "es"} (click to pop, apply, drop or stash)` : "Stash uncommitted changes")
+            .accessibility_label("Git stashes")
+            .child(svg(icon("stash")).size(11).flex_none().text_color(stashCount > 0 ? t.accent : t.dim))
+            .child(stashCount > 0 ? `Stash (${stashCount})` : "Stash"))
+        )
+        .child(h_flex().id("git-filter-toggle").w(24).h(24).flex_none().items_center().justify_center().rounded(5).border_1()
+          .border_color(showFilter ? t.accent : t.border)
+          .bg(showFilter ? t.selected : t.chrome)
+          .text_color(showFilter ? t.foreground : t.muted)
+          .cursor_pointer()
+          .hover((s) => s.bg(showFilter ? t.selected : t.hover).text_color(t.foreground))
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .on_click((_e, cx) => this.toggleFilter(cx))
+          .tooltip("Filter changed files (/)")
+          .accessibility_label("Filter changed files")
+          .child(svg("mods/file-editor/search.svg").size(11)))
+        .child(div().flex_1())
+        .child(h_flex().id("git-commit").h(26).px(11).flex_none().items_center().justify_center().rounded(6).border_1()
+          .text_size(K.SIZE.body).font_medium()
+          .when(ready, (e) => e.bg(t.solid).border_color(t.solid).text_color(t.solid_foreground).cursor_pointer()
+            .hover((s) => s.opacity(0.88)).on_click((_e, cx) => this.commit(cx)))
+          .when(!ready, (e) => e.border_color(t.border).text_color(this.committing ? t.muted : t.dim))
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .tooltip(tip)
+          .accessibility_label(buttonLabel)
+          .child(buttonLabel)))
+      .when(showFilter, (el) =>
+        el.child(h_flex().h(26).px(8).gap(6).items_center().rounded(6).border_1()
+          .border_color(this.filtering || this.filterText.trim() ? t.accent : t.border)
+          .bg(t.background)
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .on_key_down((e, cx) => {
+            if (e.key === "escape") {
+              cx.stop_propagation();
+              this.toggleFilter(cx, false);
+              this.g.handle?.focus();
+            }
+          })
+          .child(svg("mods/file-editor/search.svg").size(11).flex_none().text_color(t.dim))
+          .child(Input.new(this.filterInput).flex_1().h_full().text_size(K.SIZE.body).text_color(t.foreground))
+          .child(h_flex().id("git-filter-clear").w(18).h(18).flex_none().items_center().justify_center().rounded(4).cursor_pointer()
+            .text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground))
+            .tooltip("Clear filter").accessibility_label("Clear filter")
+            .on_click((_e, cx) => { cx.stop_propagation(); this.toggleFilter(cx, false); })
+            .child(svg("mods/file-editor/close.svg").size(10))))
+      );
   }
 
-  // A group's header, as Crew's section: 11px muted words, count and chevron on the right; on hover its "all" buttons.
-  // cursor: the keyboard's place (accent border, selected fill; px 7 + 1px border keeps the text where it was).
-  groupHeader(key, title, files, t, cursor = false) {
+  groupHeader(key, title, files, totalCount, t, cursor = false) {
     const hovered = this.hover === `h-${key}`, collapsed = this.collapsed[key];
     const changes = files.filter((f) => f.status !== "!");
+    const countLabel = totalCount !== files.length ? `${files.length}/${totalCount}` : String(files.length);
     return h_flex().id(`git-group-${key}`).h(28).flex_none().px(8).gap(8).items_center().rounded(6).cursor_pointer()
       .text_size(K.SIZE.meta).text_color(hovered || cursor ? t.foreground : t.muted)
       .when(cursor, (e) => e.px(7).border_1().border_color(t.accent).bg(t.selected))
       .accessibility_label(`${collapsed ? "Show" : "Hide"} ${title.toLowerCase()}`)
       .on_hover((h, cx) => this.hovered(`h-${key}`, h, cx))
       .on_click((_e, cx) => { this.collapsed[key] = !collapsed; cx.notify(); })
-      // The group's kind, in the 16px gutter the rows' status letters use: staged ✓, changes a diff.
       .child(div().w(16).flex_none().flex().justify_center().child(svg(icon(key === "staged" ? "check" : "diff")).size(12)))
       .child(div().flex_1().min_w(0).truncate().child(title))
       .when(hovered && key === "staged", (e) => e.child(this.rowButton("git-unstage-all", "minus", "Unstage all", t,
@@ -306,7 +497,7 @@ export class Changes {
       .when(hovered && key === "changes" && changes.length > 0, (e) => e
         .child(this.rowButton("git-discard-all", "discard", "Discard all changes", t, (_e, cx) => this.act(discardOf(changes), cx)))
         .child(this.rowButton("git-stage-all", "plus", "Stage all changes", t, (_e, cx) => this.act({ type: "stage", paths: changes.map((f) => f.path) }, cx))))
-      .child(div().flex_none().text_color(t.dim).child(String(files.length)))
+      .child(div().flex_none().text_color(cursor ? t.muted : t.dim).child(countLabel))
       .child(svg(K.ICON(collapsed ? "chevron-right" : "chevron-down")).size(12).flex_none().text_color(t.dim));
   }
 
@@ -315,10 +506,8 @@ export class Changes {
     cx.notify();
   }
 
-  // A Crew row: the status letter in the 16px gutter, the name (12 medium: a long list in semibold reads as a wall), its folder (11 dim), hover actions.
   fileRow(file, group, i, t, cursor = false) {
     const g = this.g, key = `${group}-${i}`, hovered = this.hover === key;
-    // An untracked folder git won't list into (a nested repository) comes as "dir/": its name keeps the slash.
     const dir = file.path.endsWith("/"), path = dir ? file.path.slice(0, -1) : file.path;
     const slash = path.lastIndexOf("/"), name = path.slice(slash + 1) + (dir ? "/" : ""), folder = slash >= 0 ? path.slice(0, slash) : "";
     return h_flex().id(`git-file-${key}`).h(28).flex_none().px(8).gap(8).items_center().rounded(8).cursor_pointer()
@@ -326,11 +515,14 @@ export class Changes {
       .when(cursor, (e) => e.px(7).border_1().border_color(t.accent))
       .accessibility_label(`${file.path} (${STATUS_WORD[file.status] ?? file.status})`)
       .on_hover((h, cx) => this.hovered(key, h, cx))
+      .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); this.openFileContextMenu(file, group); })
       .on_click(() => g.openFile(file, group))
       .child(div().w(16).flex_none().text_center().text_size(K.SIZE.meta).font_semibold().text_color(statusColor(t, file.status)).child(file.status))
       .child(h_flex().flex_1().min_w(0).gap(8).items_center()
         .child(div().flex_none().max_w_full().truncate().text_size(K.SIZE.body).font_medium().text_color(file.status === "D" ? t.muted : t.foreground).child(name))
-        .child(div().flex_1().min_w(0).truncate().text_size(K.SIZE.meta).text_color(t.dim).child(folder)))
+        .child(div().flex_1().min_w(0).truncate().text_size(K.SIZE.meta).text_color(cursor ? t.muted : t.dim).child(folder)))
+      .when(hovered && file.status !== "D" && !dir, (e) => e.child(this.rowButton(`git-edit-${key}`, "mods/file-editor/file.svg", "Open file in editor (o)", t,
+        () => this.editInEditor(file))))
       .when(hovered && group === "staged", (e) => e.child(this.rowButton(`git-unstage-${key}`, "minus", "Unstage", t,
         (_e, cx) => this.act({ type: "unstage", paths: [file.path] }, cx))))
       .when(hovered && group === "changes" && file.status !== "!", (e) => e
@@ -340,7 +532,6 @@ export class Changes {
         (_e, cx) => this.markResolved(file, cx))));
   }
 
-  // A Directory row in tree view: chevron, folder icon, folder name, child count, and hover actions.
   dirRow(dir, group, t, cursor = false) {
     const hovered = this.hover === `d-${dir.key}`;
     const changes = dir.files.filter((f) => f.status !== "!");
@@ -363,22 +554,25 @@ export class Changes {
       .when(hovered && group === "changes" && changes.length > 0, (e) => e
         .child(this.rowButton(`git-discard-dir-${dir.key}`, "discard", "Discard folder changes", t, (_e, cx) => this.act(discardOf(changes), cx)))
         .child(this.rowButton(`git-stage-dir-${dir.key}`, "plus", "Stage folder", t, (_e, cx) => this.act({ type: "stage", paths: changes.map((f) => f.path) }, cx))))
-      .child(div().flex_none().text_size(K.SIZE.meta).text_color(t.dim).child(String(dir.files.length)));
+      .child(div().flex_none().text_size(K.SIZE.meta).text_color(cursor ? t.muted : t.dim).child(String(dir.files.length)));
   }
 
-  // A Tree file row: indented, status letter, file name, hover actions.
-  fileRowTree(item, group, i, t, cursor = false) {
-    const file = item.file;
+  fileRowTree(entry, group, i, t, cursor = false) {
+    const file = entry.file;
     const g = this.g, key = `${group}-tree-${i}`, hovered = this.hover === key;
-    const indent = Math.min(item.depth * 14, 84);
+    const indent = Math.min(entry.depth * 14, 84);
+    const dir = file.path.endsWith("/");
     return h_flex().id(`git-file-${key}`).h(28).flex_none().pl(8 + indent).pr(8).gap(6).items_center().rounded(8).cursor_pointer()
       .when(cursor, (e) => e.bg(t.selected)).hover((s) => s.bg(cursor ? t.selected : t.hover))
       .when(cursor, (e) => e.px(7 + indent).border_1().border_color(t.accent))
       .accessibility_label(`${file.path} (${STATUS_WORD[file.status] ?? file.status})`)
       .on_hover((h, cx) => this.hovered(key, h, cx))
+      .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); this.openFileContextMenu(file, group); })
       .on_click(() => g.openFile(file, group))
       .child(div().w(16).flex_none().text_center().text_size(K.SIZE.meta).font_semibold().text_color(statusColor(t, file.status)).child(file.status))
-      .child(div().flex_1().min_w(0).truncate().text_size(K.SIZE.body).font_medium().text_color(file.status === "D" ? t.muted : t.foreground).child(item.name))
+      .child(div().flex_1().min_w(0).truncate().text_size(K.SIZE.body).font_medium().text_color(file.status === "D" ? t.muted : t.foreground).child(entry.name))
+      .when(hovered && file.status !== "D" && !dir, (e) => e.child(this.rowButton(`git-edit-${key}`, "mods/file-editor/file.svg", "Open file in editor (o)", t,
+        () => this.editInEditor(file))))
       .when(hovered && group === "staged", (e) => e.child(this.rowButton(`git-unstage-${key}`, "minus", "Unstage", t,
         (_e, cx) => this.act({ type: "unstage", paths: [file.path] }, cx))))
       .when(hovered && group === "changes" && file.status !== "!", (e) => e
@@ -388,19 +582,18 @@ export class Changes {
         (_e, cx) => this.markResolved(file, cx))));
   }
 
-  // Its header, rows and "and N more", each marked whether the cursor can stand on it (nav).
-  group(key, title, files, t, cursor) {
+  group(key, title, files, totalCount, t, cursor) {
     if (!files.length) return [];
-    if (this.collapsed[key]) return [{ nav: true, el: this.groupHeader(key, title, files, t, cursor === `h:${key}`) }];
+    if (this.collapsed[key]) return [{ nav: true, el: this.groupHeader(key, title, files, totalCount, t, cursor === `h:${key}`) }];
 
     let items;
     if (this.treeView) {
       const tree = buildTree(files);
       compactTree(tree);
       const flattened = flattenTree(tree, key, this.collapsedFolders);
-      items = flattened.slice(0, MAX_ROWS).map((item, i) => {
-        if (item.type === "dir") return { nav: true, el: this.dirRow(item, key, t, cursor === `d:${item.key}`) };
-        return { nav: true, el: this.fileRowTree(item, key, i, t, cursor === `f:${key}:${item.file.path}`) };
+      items = flattened.slice(0, MAX_ROWS).map((entry, i) => {
+        if (entry.type === "dir") return { nav: true, el: this.dirRow(entry, key, t, cursor === `d:${entry.key}`) };
+        return { nav: true, el: this.fileRowTree(entry, key, i, t, cursor === `f:${key}:${entry.file.path}`) };
       });
     } else {
       items = files.slice(0, MAX_ROWS).map((f, i) => ({ nav: true, el: this.fileRow(f, key, i, t, cursor === `f:${key}:${f.path}`) }));
@@ -408,23 +601,25 @@ export class Changes {
 
     const more = files.length > MAX_ROWS
       ? [{ el: div().h(24).flex_none().pl(32).flex().items_center().text_size(K.SIZE.meta).text_color(t.dim).child(`and ${files.length - MAX_ROWS} more`) }] : [];
-    return [{ nav: true, el: this.groupHeader(key, title, files, t, cursor === `h:${key}`) }, ...items, ...more];
+    return [{ nav: true, el: this.groupHeader(key, title, files, totalCount, t, cursor === `h:${key}`) }, ...items, ...more];
   }
 
-  // cursor: the item id the keyboard stands on (null when the list doesn't have it); top: the
-  // items scrolled past to keep it in view, which also names the scroll area (a new one starts at its top).
   render(t, { cursor = null, top = 0 } = {}) {
-    const g = this.g, { staged, changes, conflicts } = g.groups, clean = !staged.length && !changes.length && !conflicts.length;
+    const g = this.g;
+    const { staged, changes, totalStaged, totalChanges } = this.filteredGroups();
+    const repoClean = totalStaged === 0 && totalChanges === 0;
+    const filteredEmpty = !repoClean && !staged.length && !changes.length;
     let skip = top;
     const rows = [];
-    for (const r of [...this.group("staged", "Staged changes", staged, t, cursor), ...this.group("changes", "Changes", [...conflicts, ...changes], t, cursor)]) {
+    for (const r of [...this.group("staged", "Staged changes", staged, totalStaged, t, cursor), ...this.group("changes", "Changes", changes, totalChanges, t, cursor)]) {
       if (skip > 0) { skip--; continue; }
       rows.push(r.el);
     }
     return v_flex().size_full().min_h(0)
       .child(this.commitBox(t))
-      .when(clean, (e) => e.child(K.empty(t, { glyph: svg(K.ICON("circle-check")).size(20).text_color(t.dim), title: "No changes", hint: "Edits in this repository show up here" }).min_h(0)))
-      .when(!clean, (e) => e.child(v_flex().id(top ? `${g.listId}-changes-${top}` : `${g.listId}-changes`).flex_1().min_h(0).px(8).pt(4).pb(8).overflow_y_scrollbar()
+      .when(repoClean, (e) => e.child(K.empty(t, { glyph: svg(K.ICON("circle-check")).size(20).text_color(t.dim), title: "No changes", hint: "Edits in this repository show up here" }).min_h(0)))
+      .when(filteredEmpty, (e) => e.child(K.empty(t, { glyph: svg("mods/file-editor/search.svg").size(18).text_color(t.dim), title: "No matching changed files", hint: `Nothing in Changes matches "${this.filterText.trim()}"` }).min_h(0)))
+      .when(!repoClean && !filteredEmpty, (e) => e.child(v_flex().id(top ? `${g.listId}-changes-${top}` : `${g.listId}-changes`).flex_1().min_h(0).px(8).pt(4).pb(8).overflow_y_scrollbar()
         .on_size_change((size, cx) => { const h = size.height / g.unit(); if (h !== g.changesH) { g.changesH = h; cx.notify(); } })
         .children(rows)));
   }

@@ -413,7 +413,7 @@ export function commandsFor(a, v = {}, ctx = {}) {
     case "push": return [["push", ...(v.upstream ? ["--set-upstream"] : []), v.remote, a.name]];
     case "pushTag": return [["push", v.remote, `refs/tags/${a.name}`]];
     // The message is -m's own argument, so one starting with "-" stays a message.
-    case "commit": return [...(v.all ? [["add", "--all"]] : []), ["commit", "-m", message]];
+    case "commit": return [...(v.all ? [["add", "--all"]] : []), ["commit", ...(v.amend ? ["--amend"] : []), "-m", message]];
     // Fast-forward only, as manygit pulls: never a merge or a rebase.
     case "pull": return [["pull", "--ff-only", "--quiet"]];
     // Sync never guesses a branch: it pulls and pushes the configured upstream only.
@@ -465,7 +465,7 @@ export function doneText(a, v = {}) {
     case "reset": return `Reset to ${a.short} (${v.mode})`;
     case "push": return `Pushed ${a.name} to ${v.remote}`;
     case "pushTag": return `Pushed tag ${a.name} to ${v.remote}`;
-    case "commit": return "Committed";
+    case "commit": return v.amend ? "Amended last commit" : "Committed";
     case "sync": return "Synced";
     case "publish": return `Published ${a.name ?? "branch"}`;
     case "pullRebase": return "Pulled with rebase and pushed";
@@ -541,5 +541,75 @@ export function diffRows(text, full = false) {
     if (kind === "+") return { kind, number: next++, text: line.slice(1) || " " };
     if (kind === " ") { old++; return { kind, number: next++, text: line.slice(1) || " " }; }
     return { kind: "", text: line };
+  });
+}
+
+// Pairs consecutive `-` and `+` blocks into side-by-side rows while preserving `@@` hunk headers.
+export function splitDiffRows(rows) {
+  if (!Array.isArray(rows)) return null;
+  const out = [];
+  let i = 0, old = 0, next = 0;
+  while (i < rows.length) {
+    const r = rows[i];
+    if (r.kind === "@") {
+      const m = /^@@ -(\d+)(?:,\d+)? \+(\d+)/.exec(r.text ?? "");
+      if (m) { old = +m[1]; next = +m[2]; }
+      out.push(r);
+      i++;
+      continue;
+    }
+    if (r.kind === "") {
+      out.push(r);
+      i++;
+      continue;
+    }
+    if (r.kind === " ") {
+      const o = old++, n = r.number ?? next++;
+      next = n + 1;
+      out.push({
+        kind: "pair",
+        left: { kind: " ", number: o, text: r.text },
+        right: { kind: " ", number: n, text: r.text },
+        line: n,
+      });
+      i++;
+      continue;
+    }
+    const removed = [];
+    const added = [];
+    while (i < rows.length && rows[i].kind === "-") {
+      const row = rows[i++], o = row.number ?? old;
+      old = o + 1;
+      removed.push({ ...row, oldLine: o, approxNew: Math.max(1, next) });
+    }
+    while (i < rows.length && rows[i].kind === "+") {
+      const row = rows[i++], n = row.number ?? next;
+      next = n + 1;
+      added.push({ ...row, newLine: n });
+    }
+    const len = Math.max(removed.length, added.length);
+    for (let k = 0; k < len; k++) {
+      const l = removed[k] ?? null;
+      const a = added[k] ?? null;
+      out.push({
+        kind: "pair",
+        left: l ? { kind: "-", number: l.oldLine, text: l.text } : null,
+        right: a ? { kind: "+", number: a.newLine, text: a.text } : null,
+        line: a?.newLine ?? l?.approxNew ?? l?.oldLine,
+      });
+    }
+  }
+  return out;
+}
+
+// Filters commits by subject, author, hash, or branch/tag/remote ref names.
+export function filterCommits(commits, query) {
+  const raw = String(query ?? "").trim().toLowerCase();
+  if (!raw) return commits;
+  const tokens = raw.split(/\s+/).filter(Boolean);
+  return commits.filter((c) => {
+    const refs = (c.refs ?? []).map((r) => r.name).join(" ");
+    const hay = `${c.subject ?? ""} ${c.author ?? ""} ${c.email ?? ""} ${c.hash ?? ""} ${refs}`.toLowerCase();
+    return tokens.every((tok) => hay.includes(tok));
   });
 }
