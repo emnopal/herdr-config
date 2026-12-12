@@ -6,7 +6,7 @@
 
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { panes, props, run, theme, home } from "herdr";
+import { panes, props, run, spaces, theme, home } from "herdr";
 
 function icon(p, size, color) {
   if (!p?.icon) return null;
@@ -44,8 +44,12 @@ export default class Pane extends View {
     const t = theme();
     const p = this.me();
     if (!p) return div();
-    const name = ((p.program?.agent || p.program?.shell) && p.program.name) || p.title || p.program?.name || "shell";
-    const pic = icon(p.program, 14, t.dim);
+    const tabName = p.mod ? spaces().flatMap((s) => s.tabs ?? []).find((c) => c.id === p.tab)?.name : null;
+    const modTitle = p.mod === "file-editor" ? (p.name || tabName || "Editor") : p.mod === "git" || p.mod === "git-graph" ? (p.name || tabName || "Git Diff") : p.mod ? (p.name || p.title || p.mod) : null;
+    const name = modTitle || ((p.program?.agent || p.program?.shell) && p.program.name) || p.title || p.program?.name || "shell";
+    const modIcon = p.mod === "file-editor" ? svg("mods/file-editor/file.svg").size(13).flex_none().text_color(t.dim)
+      : p.mod === "git" || p.mod === "git-graph" ? svg("mods/git/icons/diff.svg").size(13).flex_none().text_color(t.dim) : null;
+    const pic = modIcon ?? icon(p.program, 14, t.dim);
     const st = p.status;
     const pane = p.pane;
     return h_flex()

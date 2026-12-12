@@ -14,7 +14,7 @@
  */
 
 import { View, div, svg, image } from "gpui-kit";
-import { v_flex, h_flex, Editor, EditorState, Input, InputState, Scrollbar, VirtualListScrollHandle } from "gpui-base";
+import { v_flex, h_flex, Editor, EditorState, Input, InputState, Scrollbar, ScrollHandle, VirtualListScrollHandle } from "gpui-base";
 import { readFile as readBinaryFile } from "fs/promises";
 import {
   spaces,
@@ -38,6 +38,8 @@ import {
   splitPathInfo,
   normalizeTabTarget,
   resolveAbsolutePath,
+  parseExplorerGitStatus,
+  isGitIgnored,
   detectLanguage,
   isMarkdownFile,
   isSvgFile,
@@ -145,7 +147,8 @@ import {
   renderSidebarSectionHeader,
 } from "./find-view.js";
 import { renderMarkdownDocument } from "./markdown-view.js";
-import { editorPosition, nextSelectionMatch, planLineEdit, wordAtCursor } from "./editor-shortcuts.js";
+import { extractSymbols, filterSymbols, symbolAt, parseBlame, breadcrumbs } from "./ide.js";
+import { detectIndentation, editorPosition, nextSelectionMatch, planLineEdit, wordAtCursor } from "./editor-shortcuts.js";
 import {
   parseDelimitedText,
   parseXlsxWorkbook,
@@ -163,6 +166,25 @@ const fileTabStates = new Map();
  * a dirty tab cannot be evicted and then overwritten by a Files-pane replace.
  */
 const dirtyFileKeys = new Set();
+
+function syncDirtyFilesShared() {
+  try {
+    setShared("file-editor.dirtyFiles", Array.from(dirtyFileKeys));
+  } catch {}
+}
+
+function recordRecentFile(root, file) {
+  if (!file) return;
+  try {
+    const key = toFileKey(root, file);
+    const prev = Array.isArray(shared("file-editor.recentFiles")) ? shared("file-editor.recentFiles") : [];
+    const next = [
+      { key, root: root ?? null, file, at: Date.now() },
+      ...prev.filter((item) => item && item.key !== key),
+    ].slice(0, 40);
+    setShared("file-editor.recentFiles", next);
+  } catch {}
+}
 
 /** Max number of file editor instances to retain in the LRU cache. */
 const MAX_CACHED_FILE_STATES = 15;
@@ -192,14 +214,24 @@ function ensureFileEditorKeyBindings(cx) {
       { keystroke: "ctrl-h", action: "file-editor.replace", context: "FileEditor" },
       { keystroke: "escape", action: "file-editor.find-close", context: "FileEditorFind" },
       { keystroke: "escape", action: "file-editor.goto-line-close", context: "FileEditorGotoLine > Input" },
+      { keystroke: "cmd-shift-o", action: "file-editor.outline", context: "FileEditor > Input || FileEditor" },
+      { keystroke: "ctrl-shift-o", action: "file-editor.outline", context: "FileEditor > Input || FileEditor" },
+      { keystroke: "escape", action: "file-editor.outline-close", context: "FileEditorOutline > Input" },
+      { keystroke: "up", action: "file-editor.outline-prev", context: "FileEditorOutline > Input" },
+      { keystroke: "down", action: "file-editor.outline-next", context: "FileEditorOutline > Input" },
+      { keystroke: "cmd-alt-b", action: "file-editor.blame", context: "FileEditor > Input || FileEditor" },
       { keystroke: "alt-up", action: "file-editor.move-line-up", context: "FileEditorCode > Input" },
       { keystroke: "alt-down", action: "file-editor.move-line-down", context: "FileEditorCode > Input" },
       { keystroke: "alt-shift-up", action: "file-editor.duplicate-line-up", context: "FileEditorCode > Input" },
       { keystroke: "alt-shift-down", action: "file-editor.duplicate-line-down", context: "FileEditorCode > Input" },
       { keystroke: "cmd-shift-k", action: "file-editor.delete-line", context: "FileEditorCode > Input" },
       { keystroke: "ctrl-shift-k", action: "file-editor.delete-line", context: "FileEditorCode > Input" },
+      { keystroke: "cmd-j", action: "file-editor.join-lines", context: "FileEditorCode > Input" },
+      { keystroke: "cmd-shift-d", action: "file-editor.duplicate-selection", context: "FileEditorCode > Input" },
       { keystroke: "cmd-/", action: "file-editor.toggle-line-comment", context: "FileEditorCode > Input" },
       { keystroke: "ctrl-/", action: "file-editor.toggle-line-comment", context: "FileEditorCode > Input" },
+      { keystroke: "cmd-]", action: "file-editor.indent-lines", context: "FileEditorCode > Input" },
+      { keystroke: "cmd-[", action: "file-editor.outdent-lines", context: "FileEditorCode > Input" },
       { keystroke: "cmd-d", action: "file-editor.select-next-match", context: "FileEditorCode > Input" },
       { keystroke: "cmd-shift-l", action: "file-editor.highlight-matches", context: "FileEditorCode > Input" },
       { keystroke: "cmd-shift-f", action: "file-editor.search", context: "FilesPane" },
@@ -558,13 +590,17 @@ export default class FileEditor extends View {
     this.replaceInput = null;
     this.gotoLineInput?.release();
     this.gotoLineInput = null;
+    this.outlineInput?.release();
+    this.outlineInput = null;
+    this.outlineScroll?.release();
+    this.outlineScroll = null;
     try {
       this.findScrollHandle?.release();
     } catch {}
     this.findScrollHandle = null;
     this.findUndo = [];
     this.findSyntax = null;
-    for (const input of [this.searchInput, this.searchReplaceInput, this.includeInput, this.excludeInput]) {
+    for (const input of [this.searchInput, this.searchReplaceInput, this.includeInput, this.excludeInput, this.treeFilterInput, this.createInput]) {
       try {
         input?.release();
       } catch {}
@@ -573,6 +609,8 @@ export default class FileEditor extends View {
     this.searchReplaceInput = null;
     this.includeInput = null;
     this.excludeInput = null;
+    this.treeFilterInput = null;
+    this.createInput = null;
 
     // Cache the tab state before closing so returning to it preserves cursor, scroll and settings
     if (this.fileKey) {
@@ -748,6 +786,19 @@ export default class FileEditor extends View {
     this.findUndo = [];
     this.lastReplaceActionAt = 0;
     this.lastPendingFindTimestamp = null;
+    this.lastPendingGotoTimestamp = null;
+    const gotoSignature = p.goto && Number.isInteger(Number(p.goto.line)) && Number(p.goto.line) >= 1
+      ? `${Number(p.goto.line)}:${Number(p.goto.column) || 1}`
+      : null;
+    const consumedGoto = cached?.gotoSignature ?? null;
+    if (gotoSignature && gotoSignature !== consumedGoto) {
+      this.gotoSignature = gotoSignature;
+      this.pendingGoto = { line: Number(p.goto.line), column: Number(p.goto.column) || 1 };
+      this.viewMode = "code";
+    } else {
+      this.gotoSignature = consumedGoto;
+      this.pendingGoto = null;
+    }
     if (this.find.open) {
       // A find prop wins over the preview default: the highlighted match view is
       // the surface that brings a line into view with all matches marked.
@@ -833,6 +884,7 @@ export default class FileEditor extends View {
       pictureScrollX: this.pictureScrollX ?? existing.pictureScrollX ?? 0,
       pictureScrollY: this.pictureScrollY ?? existing.pictureScrollY ?? 0,
       findPropSignature: this.findPropSignature ?? existing.findPropSignature ?? null,
+      gotoSignature: this.gotoSignature ?? existing.gotoSignature ?? null,
       dirty: this.dirty,
       lastAccess: Date.now(),
       ...patch,
@@ -840,6 +892,7 @@ export default class FileEditor extends View {
     fileTabStates.set(this.fileKey, updated);
     if (updated.dirty) dirtyFileKeys.add(this.fileKey);
     else dirtyFileKeys.delete(this.fileKey);
+    syncDirtyFilesShared();
     savePersistedTabState(this.fileKey, {
       viewMode: updated.viewMode,
       imageZoom: updated.imageZoom,
@@ -851,6 +904,7 @@ export default class FileEditor extends View {
       sheetScrollX: updated.sheetScrollX,
       sheetScrollY: updated.sheetScrollY,
       findPropSignature: updated.findPropSignature,
+      gotoSignature: updated.gotoSignature,
       dirty: updated.dirty === true,
     });
     const evicted = pruneFileTabStates(fileTabStates, MAX_CACHED_FILE_STATES, this.fileKey);
@@ -916,6 +970,7 @@ export default class FileEditor extends View {
       }),
     };
     setShared("file-editor.openTabs", updatedOpenTabs);
+    recordRecentFile(this.root, this.file);
   }
 
   /**
@@ -1048,6 +1103,30 @@ export default class FileEditor extends View {
         Date.now() - Number(pendingFind.timestamp) > PENDING_FIND_TTL_MS
       ) {
         setShared("file-editor.pendingFind", null);
+      }
+    }
+
+    const pendingGoto = shared("file-editor.pendingGoto");
+    if (pendingGoto) {
+      const ts = Number(pendingGoto.timestamp);
+      if (
+        pendingGoto.fileKey === this.fileKey &&
+        ts !== this.lastPendingGotoTimestamp &&
+        (!Number.isFinite(ts) || Date.now() - ts <= PENDING_FIND_TTL_MS)
+      ) {
+        this.lastPendingGotoTimestamp = ts;
+        setShared("file-editor.pendingGoto", null);
+        const line = Number(pendingGoto.line);
+        if (Number.isInteger(line) && line >= 1) {
+          this.pendingGoto = { line, column: Number(pendingGoto.column) || 1 };
+          if (this.hasPreviewToggle() && this.viewMode !== "code") {
+            this.viewMode = "code";
+          }
+          this.applyPendingGoto(cx);
+          changed = true;
+        }
+      } else if (Number.isFinite(ts) && Date.now() - ts > PENDING_FIND_TTL_MS) {
+        setShared("file-editor.pendingGoto", null);
       }
     }
 
@@ -1197,6 +1276,7 @@ export default class FileEditor extends View {
             }
           }
           if (this.find?.open) this.refreshFindMatches(cx, false);
+          if (this.pendingGoto) this.applyPendingGoto(cx);
           this.updateCachedTabState();
         } else {
           this.code?.release();
@@ -1306,6 +1386,7 @@ export default class FileEditor extends View {
     this.code = EditorState.new({
       language,
       value: editorValue,
+      ...(this.indentation = detectIndentation(this.rawText ?? editorValue)),
       readonly: this.isReadonly(),
       line_numbers: true,
       folding: true,
@@ -1513,12 +1594,12 @@ export default class FileEditor extends View {
         }
         if (this.closed) return;
         this.rawText = textToSave;
-        this.preparedText = textToSave;
-        this.dirty = this.code ? isContentDirty(this.code.value(), textToSave) : false;
+        this.preparedText = this.code?.value() ?? this.preparedText ?? textToSave;
+        this.dirty = isContentDirty(this.preparedText, textToSave);
         this.saving = false;
         this.fileError = null;
-        this.lineCount = this.code ? countLines(this.code.value()) : countLines(textToSave);
-        this.updateCachedTabState({ dirty: false, rawText: textToSave, preparedText: textToSave });
+        this.lineCount = countLines(this.preparedText);
+        this.updateCachedTabState();
         notify({
           title: "Saved",
           body: base,
@@ -1833,7 +1914,7 @@ export default class FileEditor extends View {
           }
           if (this.watchToken === token && !this.closed) {
             if (shouldReloadWatchedFile(changed, root, this.file)) {
-              if (this.dirty) {
+              if (this.dirty || this.saving) {
                 // Do not clobber active unsaved edits with background disk reload
                 continue;
               }
@@ -1931,6 +2012,8 @@ export default class FileEditor extends View {
       .on_action("file-editor.find-prev", (_event, cx) => this.stepFindOrOpen(-1, cx))
       .on_action("file-editor.find-close", (_event, cx) => this.closeFind(cx))
       .on_action("file-editor.goto-line", (_event, cx) => this.openGotoLine(cx))
+      .on_action("file-editor.outline", (_event, cx) => this.openOutline(cx))
+      .on_action("file-editor.blame", (_event, cx) => this.toggleBlame(cx))
       .on_key_down((event, cx) => this.handleKeyDown(event, cx))
       .on_key_up((event, cx) => this.handleKeyUp(event, cx))
       .on_mouse_move((event, cx) => this.rememberViewport(event?.bounds, cx))
@@ -1964,7 +2047,6 @@ export default class FileEditor extends View {
                   .text_size(12.5)
                   .truncate()
                   .when(preview, (el) => el.italic())
-                  .when(preview, (el) => el.text_color(t.dim))
                   .when(preview, (el) => el.tooltip("Preview tab — double-click the file in the Explorer to keep it open"))
                   .child(base)
               )
@@ -2000,7 +2082,26 @@ export default class FileEditor extends View {
                 .child(svg("mods/file-editor/copy.svg").size(12))
             )
           )
-          .child(div().flex_1().min_w(0).truncate().text_size(10.5).text_color(t.dim).child(dir))
+          .child(this.renderBreadcrumbs(t, dir, isCodeView))
+          .when(isCodeView && !this.on, (e) =>
+            e.child(
+              h_flex()
+                .id("file-editor-blame")
+                .flex_none()
+                .h(24)
+                .px(6)
+                .items_center()
+                .rounded(4)
+                .cursor_pointer()
+                .text_size(10.5)
+                .when(this.blame?.open, (b) => b.bg(t.raised).text_color(t.foreground))
+                .when(!this.blame?.open, (b) => b.text_color(t.muted))
+                .hover((b) => b.bg(t.hover))
+                .tooltip("Git blame (Cmd+Alt+B)")
+                .on_click((_e, cx) => this.toggleBlame(cx))
+                .child("Blame")
+            )
+          )
           .child(
             h_flex()
               .flex_none()
@@ -2236,12 +2337,15 @@ export default class FileEditor extends View {
                       : isSvg
                         ? this.renderSvgView(t)
                         : this.renderSpreadsheetView(t)
+                    : this.blame?.open
+                      ? this.renderBlame(t, codeFont)
                     : this.find?.open && !this.find.editing
                       ? renderFindCodeView(this, t, codeFont)
                       : this.renderCodeView(t)
           )
           .when(this.find?.open && !this.isImage, (el) => el.child(renderFindBar(this, t)))
           .when(this.gotoLineOpen, (el) => el.child(this.renderGotoLine(t)))
+          .when(this.outlineOpen, (el) => el.child(this.renderOutline(t)))
       );
   }
 
@@ -3101,7 +3205,11 @@ export default class FileEditor extends View {
             .on_action("file-editor.duplicate-line-up", (_event, cx) => this.editSelectedLines("duplicate", -1, cx))
             .on_action("file-editor.duplicate-line-down", (_event, cx) => this.editSelectedLines("duplicate", 1, cx))
             .on_action("file-editor.delete-line", (_event, cx) => this.editSelectedLines("delete", 0, cx))
+            .on_action("file-editor.join-lines", (_event, cx) => this.editSelectedLines("join", 0, cx))
+            .on_action("file-editor.duplicate-selection", (_event, cx) => this.editSelectedLines("duplicate-selection", 1, cx))
             .on_action("file-editor.toggle-line-comment", (_event, cx) => this.editSelectedLines("comment", 0, cx))
+            .on_action("file-editor.indent-lines", (_event, cx) => this.editSelectedLines("indent", 1, cx))
+            .on_action("file-editor.outdent-lines", (_event, cx) => this.editSelectedLines("indent", -1, cx))
         )
         .child(Editor.new(this.code).id(codeId).flex_1().min_h(0));
     }
@@ -3125,7 +3233,11 @@ export default class FileEditor extends View {
   editSelectedLines(operation, direction, cx) {
     if (!this.code || this.isReadonly() || typeof this.code.replace !== "function") return;
     cx.stop_propagation();
-    const prefix = operation === "comment" ? this.lineCommentPrefix() : undefined;
+    const prefix = operation === "comment"
+      ? this.lineCommentPrefix()
+      : operation === "indent"
+        ? (this.indentation?.hard_tabs ? "\t" : " ".repeat(this.indentation?.tab_size ?? 2))
+        : undefined;
     const edit = planLineEdit(this.code.value(), this.code.selected_range(), operation, direction, prefix);
     if (!edit) return;
     this.code.set_selected_range(edit.range);
@@ -3138,7 +3250,230 @@ export default class FileEditor extends View {
     if (["js", "rust", "go", "c", "cpp", "java", "swift", "kotlin", "php"].includes(language)) return "//";
     if (["python", "bash", "yaml", "ruby", "dockerfile", "makefile", "cmake"].includes(language)) return "#";
     if (["lua", "sql"].includes(language)) return "--";
-    if (splitPathInfo(this.file).ext === "jsonc") return "//";
+    if (language === "json") return "//";
+    if (language === "css") return ["/*", "*/"];
+    if (["html", "xml", "markdown"].includes(language)) return ["<!--", "-->"];
+  }
+
+  /** Breadcrumbs: folder segments (click copies the absolute folder path) and the symbol at the cursor (click opens the outline). */
+  renderBreadcrumbs(t, dir, isCodeView) {
+    const sep = () => div().flex_none().text_color(t.dim).child("›");
+    const items = [];
+    breadcrumbs(dir).forEach((crumb, i) => {
+      if (i) items.push(sep());
+      items.push(div()
+        .id(fileElementId(`file-editor-crumb-${i}`, this.fileKey))
+        .flex_none()
+        .cursor_pointer()
+        .hover((s) => s.text_color(t.foreground))
+        .tooltip("Copy folder path")
+        .on_click((_e, cx) => {
+          const full = this.root ? `${this.root}/${crumb.path}` : crumb.path;
+          cx.write_to_clipboard(full);
+          notify({ title: "Path copied", body: full, level: "success", timeout: 1500 });
+        })
+        .child(crumb.label));
+    });
+    if (isCodeView && this.code) {
+      const symbol = symbolAt(extractSymbols(this.code.value()), this.code.selected_range()?.start ?? 0);
+      if (dir) items.push(sep());
+      items.push(div()
+        .id(fileElementId("file-editor-crumb-symbol", this.fileKey))
+        .min_w(0)
+        .truncate()
+        .cursor_pointer()
+        .text_color(symbol ? t.muted : t.dim)
+        .hover((s) => s.text_color(t.foreground))
+        .tooltip("Go to symbol (Cmd+Shift+O)")
+        .on_click((_e, cx) => this.openOutline(cx))
+        .child(symbol ? symbol.name : "…"));
+    }
+    return h_flex().flex_1().min_w(0).gap(4).items_center().overflow_hidden().text_size(10.5).text_color(t.dim).children(items);
+  }
+
+  /** Moves the caret to `offset` in Code view and focuses the editor. */
+  jumpToOffset(offset, cx) {
+    if (!this.code) return;
+    this.code.set_selected_range({ start: offset, end: offset });
+    this.code.focus?.();
+    cx.notify();
+  }
+
+  /** Opens the Go to Symbol picker for the current buffer. */
+  openOutline(cx) {
+    if (this.closed || this.outlineOpen || this.loading || this.fileError || this.isBinary || this.isImage || this.isXlsx) return;
+    if (this.hasPreviewToggle() && this.viewMode !== "code") this.setViewMode("code", cx, { focus: false });
+    if (!this.code) return;
+    this.closeFind(cx, { focus: false });
+    this.gotoLineOpen = false;
+    if (this.blame) this.blame.open = false;
+    if (!this.outlineInput) {
+      this.outlineInput = InputState.new({ placeholder: "Go to symbol" });
+      this.outlineInput.on("submit", (_event, eventCx) => {
+        const picked = this.outlineMatches()[this.outlineIndex];
+        if (picked) this.pickOutline(picked, eventCx);
+      });
+      this.outlineInput.on("change", (_event, eventCx) => {
+        this.outlineIndex = 0;
+        this.outlineScroll?.scroll_to_item(0);
+        eventCx.notify();
+      });
+      this.outlineScroll = ScrollHandle.new();
+    }
+    this.outlineIndex = 0;
+    this.outlineSymbols = extractSymbols(this.code.value());
+    this.outlineInput.set_value("");
+    this.outlineOpen = true;
+    this.outlineInput.focus();
+    cx.notify();
+    cx.timer.after(16, () => {
+      if (!this.closed && this.outlineOpen) this.outlineInput.focus();
+    });
+  }
+
+  outlineMatches() {
+    return filterSymbols(this.outlineSymbols ?? [], this.outlineInput?.value()).slice(0, 300);
+  }
+
+  /** Moves the Go to Symbol highlight, wrapping at either end. */
+  stepOutline(delta, cx) {
+    const count = this.outlineMatches().length;
+    if (!count) return;
+    this.outlineIndex = (this.outlineIndex + delta + count) % count;
+    this.outlineScroll?.scroll_to_item(this.outlineIndex);
+    cx.notify();
+  }
+
+  pickOutline(symbol, cx) {
+    this.outlineOpen = false;
+    this.jumpToOffset(symbol.offset, cx);
+  }
+
+  closeOutline(cx) {
+    this.outlineOpen = false;
+    this.code?.focus?.();
+    cx.notify();
+  }
+
+  renderOutline(t) {
+    const matches = this.outlineMatches();
+    return v_flex()
+      .id("file-editor-outline")
+      .absolute()
+      .top(8)
+      .right(12)
+      .w(360)
+      .max_w("92%")
+      .max_h(420)
+      .p(8)
+      .gap(5)
+      .rounded(6)
+      .bg(t.raised)
+      .border_1()
+      .border_color(t.border)
+      .key_context("FileEditorOutline")
+      .on_action("file-editor.outline-close", (_event, cx) => this.closeOutline(cx))
+      .on_action("file-editor.outline-prev", (_event, cx) => this.stepOutline(-1, cx))
+      .on_action("file-editor.outline-next", (_event, cx) => this.stepOutline(1, cx))
+      .on_mouse_down("left", (_event, cx) => cx.stop_propagation())
+      .child(Input.new(this.outlineInput)
+        .id("file-editor-outline-input")
+        .h(24)
+        .w_full()
+        .px(7)
+        .rounded(4)
+        .border_1()
+        .border_color(t.border)
+        .bg(t.background)
+        .text_size(12)
+        .text_color(t.foreground))
+      .child(v_flex()
+        .id("file-editor-outline-list")
+        .min_h(0)
+        .flex_1()
+        .overflow_y_scrollbar()
+        .track_scroll(this.outlineScroll)
+        .when(matches.length === 0, (el) => el.child(div().p(6).text_size(11).text_color(t.dim).child("No symbols")))
+        .children(matches.map((symbol, i) => h_flex()
+          .id(`file-editor-outline-${i}`)
+          .h(22)
+          .pl(6 + symbol.depth * 10)
+          .pr(6)
+          .gap(8)
+          .items_center()
+          .rounded(4)
+          .cursor_pointer()
+          .when(i === this.outlineIndex, (row) => row.bg(t.selected))
+          .hover((row) => row.bg(t.hover))
+          .on_click((_e, cx) => this.pickOutline(symbol, cx))
+          .child(div().flex_none().w(48).text_size(9.5).text_color(t.dim).child(symbol.kind))
+          .child(div().flex_1().min_w(0).truncate().text_size(12).child(symbol.name))
+          .child(div().flex_none().text_size(10).text_color(t.dim).child(String(symbol.line))))));
+  }
+
+  /** Toggles the full-file Git blame view, loading it from git on open. */
+  toggleBlame(cx) {
+    if (this.blame?.open) {
+      this.blame.open = false;
+      this.code?.focus?.();
+      cx.notify();
+      return;
+    }
+    if (this.on || !this.code || this.isBinary || this.isImage || this.isXlsx) return;
+    this.outlineOpen = false;
+    this.closeFind(cx, { focus: false });
+    const full = this.root ? `${this.root}/${this.file}` : this.file;
+    const { base, dir } = splitPathInfo(full);
+    this.blame = { open: true, loading: true, lines: [], error: null };
+    cx.notify();
+    cx.spawn(async (cx) => {
+      const r = await exec("git", ["-C", dir || ".", "blame", "--porcelain", "--", base], {}).catch((e) => ({ code: 1, stderr: String(e) }));
+      if (!this.blame) return;
+      this.blame.loading = false;
+      if (r.code === 0) this.blame.lines = parseBlame(r.stdout);
+      else this.blame.error = (r.stderr || "git blame failed").trim();
+      cx.notify();
+    });
+  }
+
+  renderBlame(t, codeFont) {
+    const b = this.blame;
+    if (b.loading || b.error) {
+      return div().flex_1().p(16).text_size(12).text_color(b.error ? t.ansi1 : t.dim).child(b.loading ? "Loading blame…" : b.error);
+    }
+    const date = (s) => (s ? new Date(s * 1000).toISOString().slice(0, 10) : "");
+    let prev = null;
+    return v_flex()
+      .id(fileElementId("file-editor-blame-list", this.fileKey))
+      .flex_1()
+      .min_h(0)
+      .overflow_y_scrollbar()
+      .font_family(codeFont)
+      .text_size(12)
+      .children(b.lines.map((l) => {
+        const first = l.sha !== prev;
+        prev = l.sha;
+        const uncommitted = /^0+$/.test(l.sha);
+        return h_flex()
+          .id(`file-editor-blame-${l.line}`)
+          .h(20)
+          .flex_none()
+          .items_center()
+          .cursor_pointer()
+          .hover((row) => row.bg(t.hover))
+          .when(first, (row) => row.border_t(1).border_color(t.border))
+          .tooltip(uncommitted ? "Not committed yet" : `${l.sha.slice(0, 8)} · ${l.author} · ${date(l.time)}\n${l.summary}\nClick to edit this line`)
+          .on_click((_e, cx) => {
+            b.open = false;
+            this.jumpToOffset(editorPosition(this.code.value(), `${l.line}:1`) ?? 0, cx);
+          })
+          .child(h_flex().flex_none().w(260).px(8).gap(8).text_size(10.5).text_color(t.dim).bg(t.chrome).h_full().items_center()
+            .when(first, (c) => c
+              .child(div().flex_none().w(70).text_color(uncommitted ? t.accent : t.muted).child(uncommitted ? "uncommitted" : date(l.time)))
+              .child(div().flex_1().min_w(0).truncate().child(uncommitted ? "" : `${l.author} · ${l.summary}`))))
+          .child(div().flex_none().w(44).pr(8).text_size(10.5).text_color(t.dim).text_right().child(String(l.line)))
+          .child(div().flex_1().min_w(0).truncate().whitespace_nowrap().child(l.text || " "));
+      }));
   }
 
   /** Opens the line input above the file, switching text previews to Code view. */
@@ -3184,6 +3519,36 @@ export default class FileEditor extends View {
     this.gotoLineOpen = false;
     this.code?.focus?.();
     cx.notify();
+  }
+
+  /** Applies a pending direct line/column jump once the code editor buffer is ready. */
+  applyPendingGoto(cx) {
+    if (!this.pendingGoto || this.closed || this.isBinary || this.isImage || this.isXlsx || this.preparedText === null) {
+      return;
+    }
+    if (this.hasPreviewToggle() && this.viewMode !== "code") {
+      this.viewMode = "code";
+    }
+    if (!this.code) this.rebuildEditor();
+    if (typeof this.code?.set_selected_range !== "function") return;
+    const target = this.pendingGoto;
+    this.pendingGoto = null;
+    const text = this.code.value();
+    let offset = editorPosition(text, `${target.line}:${target.column || 1}`);
+    if (offset === null) {
+      const totalLines = Math.max(1, countLines(text));
+      offset = editorPosition(text, `${Math.min(Math.max(1, target.line), totalLines)}:1`) ?? 0;
+    }
+    this.closeFind(cx, { focus: false });
+    this.code.set_selected_range({ start: offset, end: offset });
+    this.code.focus?.();
+    this.updateCachedTabState();
+    cx?.timer?.after?.(30, () => {
+      if (!this.closed && this.code) {
+        this.code.set_selected_range({ start: offset, end: offset });
+        this.code.focus?.();
+      }
+    });
   }
 
   /** Renders the Go to Line field with keyboard dismissal and validation feedback. */
@@ -3949,6 +4314,7 @@ export default class FileEditor extends View {
     this.folders = new Set();
     this.pending = new Set();
     this.marks = {};
+    this.changedFolders = new Map();
     this.selectedFile = null;
     this.hoveredPath = null;
     this.previewFiles = new Set();
@@ -3957,7 +4323,9 @@ export default class FileEditor extends View {
     this.pendingContextTarget = null;
     this.renameDialog = null;
     this.deleteDialog = null;
+    this.createDialog = null;
     this.renameInput = null;
+    this.createInput = null;
     this.actionPending = false;
     this.filesFocusHandle = cx.focus_handle();
     this.loading = false;
@@ -3966,11 +4334,27 @@ export default class FileEditor extends View {
     this.watchToken = null;
     this.error = null;
     this.limited = false;
+    this.paneRole = p?.mode === "explorer" ? "explorer" : p?.mode === "search" ? "search" : "combined";
+    this.lastFocusSearchAt = 0;
+    this.lastFocusExplorerAt = 0;
+    this.treeFilter = "";
+    this.treeFilterFiles = null;
+    this.treeFilterLoading = false;
+    this.treeFilterInput = InputState.new({ placeholder: "Filter files in project…" });
+    this.treeFilterInput.on("change", (_e, eventCx) => this.handleTreeFilterChange(eventCx));
+    this.treeFilterInput.on("submit", (_e, eventCx) => {
+      const first = this.filteredTreeFiles()?.[0];
+      if (first) this.openFileTab(first.path, eventCx, { permanent: true });
+    });
 
     // Collapsible sidebar sections and the workspace search state. Search
     // results live in memory; the actual scan runs off the UI thread in
     // executeSearch and is discarded when its token is stale.
-    this.sections = normalizeSections(shared("file-editor.sections"));
+    this.sections = this.paneRole === "explorer"
+      ? { explorer: true, search: false }
+      : this.paneRole === "search"
+        ? { explorer: false, search: true }
+        : normalizeSections(shared("file-editor.sections"));
     this.search = {
       query: "",
       caseSensitive: false,
@@ -4346,6 +4730,7 @@ export default class FileEditor extends View {
       this.folders = new Set(saved?.folders);
       this.pending = new Set();
       this.marks = {};
+      this.changedFolders = new Map();
       this.selectedFile = saved?.selectedFile ?? null;
       this.hoveredPath = null;
       this.contextMenu = null;
@@ -4364,6 +4749,9 @@ export default class FileEditor extends View {
       this.search.error = null;
       this.search.warning = null;
       this.searchRows = [];
+      this.treeFilterFiles = null;
+      this.treeFilterLoading = false;
+      if (this.treeFilter?.trim().length > 0) this.ensureTreeFilterIndex(cx);
       if (this.search.query.trim().length > 0) this.scheduleSearch(cx);
     }
 
@@ -4395,31 +4783,24 @@ export default class FileEditor extends View {
           }
         }
 
-        const top = await exec("git", ["rev-parse", "--show-toplevel"], { cwd, on }).catch(() => null);
-        const marks = {};
-        if (top?.code === 0) {
+        const prefix = await exec("git", ["rev-parse", "--show-prefix"], { cwd, on }).catch(() => null);
+        let gitStatus = { marks: {}, folders: new Map(), ignored: new Set() };
+        if (prefix?.code === 0) {
           const status = await exec(
             "git",
-            ["--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"],
+            ["--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain=v1", "-z", "--renames", "--untracked-files=all", "--ignored=matching"],
             { cwd, on }
           ).catch(() => null);
 
           if (status?.code === 0) {
-            for (const entry of status.stdout.split("\0").filter(Boolean).slice(0, TOTAL)) {
-              const xy = entry.slice(0, 2);
-              const rel = entry.slice(3).trim();
-              const val = xy === "??" || xy.includes("A") ? "A" : xy.includes("U") ? "U" : xy.includes("D") ? "D" : "M";
-              marks[rel] = val;
-              marks[`${cwd}/${rel}`] = val;
-              if (top?.stdout) {
-                marks[`${top.stdout.trim()}/${rel}`] = val;
-              }
-            }
+            gitStatus = parseExplorerGitStatus(status.stdout, prefix.stdout.replace(/\r?\n$/, ""), TOTAL);
           }
         }
 
         if (!this.current(context)) return;
-        this.marks = marks;
+        this.marks = gitStatus.marks;
+        this.changedFolders = gitStatus.folders;
+        this.ignoredPaths = gitStatus.ignored;
         this.error = null;
         this.watch(cwd, cx);
       } catch (e) {
@@ -4863,6 +5244,7 @@ export default class FileEditor extends View {
         const oldDirtyKey = toFileKey(root, oldPath);
         const newDirtyKey = toFileKey(root, newPath);
         if (dirtyFileKeys.delete(oldDirtyKey)) dirtyFileKeys.add(newDirtyKey);
+        syncDirtyFilesShared();
 
         if (this.context) {
           await this.loadFolder(parentFolder, this.context);
@@ -4876,7 +5258,14 @@ export default class FileEditor extends View {
           timeout: 2000,
         });
       } catch (err) {
-        if (this.renameDialog) {
+        if (this.createDialog) {
+      if (event.key === "escape") {
+        cx.stop_propagation();
+        this.closeModals(cx);
+      }
+      return;
+    }
+    if (this.renameDialog) {
           this.renameDialog.error = err?.message || String(err) || "Failed to rename";
         }
       } finally {
@@ -4962,6 +5351,7 @@ export default class FileEditor extends View {
         for (const key of Array.from(dirtyFileKeys)) {
           if (key === deletedKey || key.startsWith(`${deletedKey}/`)) dirtyFileKeys.delete(key);
         }
+        syncDirtyFilesShared();
 
         if (this.context) {
           await this.loadFolder(parentFolder, this.context);
@@ -4997,8 +5387,15 @@ export default class FileEditor extends View {
       } catch {}
       this.renameInput = null;
     }
+    if (this.createInput) {
+      try {
+        this.createInput.release();
+      } catch {}
+      this.createInput = null;
+    }
     this.renameDialog = null;
     this.deleteDialog = null;
+    this.createDialog = null;
     this.replaceDialog = null;
     if (cx) cx.notify();
   }
@@ -5010,6 +5407,13 @@ export default class FileEditor extends View {
    * @param {import("gpui-kit").ViewContext} cx
    */
   handleFilesKeyDown(event, cx) {
+    if (this.createDialog) {
+      if (event.key === "escape") {
+        cx.stop_propagation();
+        this.closeModals(cx);
+      }
+      return;
+    }
     if (this.renameDialog) {
       if (event.key === "escape") {
         cx.stop_propagation();
@@ -6342,6 +6746,8 @@ export default class FileEditor extends View {
           .when(!menu.dir && hasEmptySplit, (el) =>
             el.child(item("files-menu-open-pane", "Place in empty pane", "mods/file-editor/file.svg", (cx) => this.openFileTab(menu.path, cx, { permanent: true })))
           )
+          .child(item("files-menu-new-file", "New file…", "mods/file-editor/file.svg", (cx) => this.openCreateDialog(false, menu.dir ? menu.path : splitPathInfo(menu.path).dir, cx)))
+          .child(item("files-menu-new-folder", "New folder…", "mods/git/icons/folder.svg", (cx) => this.openCreateDialog(true, menu.dir ? menu.path : splitPathInfo(menu.path).dir, cx)))
           .child(item("files-menu-copy", "Copy path", "mods/file-editor/copy.svg", (cx) => this.copyPathToClipboard(menu.path, menu.dir, cx)))
           .child(item("files-menu-rename", "Rename", "mods/file-editor/rename.svg", (cx) => this.openRenameDialog(menu.path, menu.dir, cx)))
           .child(
@@ -6368,10 +6774,13 @@ export default class FileEditor extends View {
       const path = prefix ? `${prefix}/${entry.name}` : entry.name;
       const absPath = this.root ? resolveAbsolutePath(this.root, path) : "";
       const open = this.folders.has(path);
-      const mark = this.marks[`${this.root}/${path}`] || this.marks[path];
+      const mark = entry.dir
+        ? this.changedFolders.has(path) && { text: "•", kind: this.changedFolders.get(path), label: "Contains Git changes" }
+        : this.marks[path];
       const isSelected = this.selectedFile === path;
       const isHovered = this.hoveredPath === path;
       const isPreview = !entry.dir && this.previewFiles?.has(path);
+      const isIgnored = !mark && isGitIgnored(this.ignoredPaths, path);
 
       out.push(
         h_flex()
@@ -6417,8 +6826,9 @@ export default class FileEditor extends View {
                   .min_w(0)
                   .truncate()
                   .when(isPreview, (el) => el.italic())
-                  .when(isPreview, (el) => el.text_color(t.dim))
-                  .when(isPreview, (el) => el.tooltip("Preview — double-click to keep this file open"))
+                  .when(isIgnored, (el) => el.text_color(t.dim))
+                  .when(isPreview, (el) => el.tooltip("Preview (double-click to keep this file open)"))
+                  .when(isIgnored && !isPreview, (el) => el.tooltip("Ignored by .gitignore"))
                   .child(entry.name)
               )
               .when(isHovered, (el) =>
@@ -6441,18 +6851,289 @@ export default class FileEditor extends View {
               )
           )
           .child(div().flex_1())
-          .when(Boolean(mark), (el) =>
-            el.child(
-              div()
-                .text_size(11)
-                .text_color(mark === "A" ? t.ansi2 : mark === "D" || mark === "U" ? t.ansi1 : t.blocked)
-                .child(mark)
-            )
-          )
+          .when(Boolean(mark), (el) => el.child(this.renderGitBadge(mark, t)))
       );
       if (entry.dir && open) this.rows(path, depth + 1, out, t);
     }
     return out;
+  }
+
+  handleTreeFilterChange(cx) {
+    this.treeFilter = this.treeFilterInput?.value() ?? "";
+    if (this.treeFilter.trim().length > 0 && !this.treeFilterFiles && !this.treeFilterLoading) {
+      this.ensureTreeFilterIndex(cx);
+    }
+    cx.notify();
+  }
+
+  clearTreeFilter(cx) {
+    this.treeFilter = "";
+    this.treeFilterInput?.set_value("");
+    cx.notify();
+  }
+
+  collapseAllFolders(cx) {
+    this.folders.clear();
+    cx.notify();
+  }
+
+  ensureTreeFilterIndex(cx) {
+    const cwd = this.root;
+    const on = this.on;
+    const key = this.context?.key;
+    if (!cwd || this.treeFilterLoading) return;
+    this.treeFilterLoading = true;
+    cx.spawn(async (asyncCx) => {
+      let list = null;
+      try {
+        const rg = await exec("rg", ["--files", "--hidden", "-g", "!.git", "-g", "!node_modules"], { cwd, on }).catch(() => null);
+        if (rg?.code === 0) {
+          list = rg.stdout.split(/\r?\n/).map((s) => s.replace(/^\.\//, "")).filter(Boolean);
+        } else {
+          const top = await exec("git", ["rev-parse", "--show-toplevel"], { cwd, on }).catch(() => null);
+          if (top?.code === 0) {
+            const ls = await exec("git", ["ls-files", "--cached", "--others", "--exclude-standard"], { cwd, on }).catch(() => null);
+            if (ls?.code === 0) list = ls.stdout.split(/\r?\n/).filter(Boolean);
+          }
+          if (!list) {
+            const found = await exec("find", [".", "-maxdepth", "6", "(", "-name", ".git", "-o", "-name", "node_modules", ")", "-prune", "-o", "-type", "f", "-print"], { cwd, on }).catch(() => null);
+            if (found?.code === 0) list = found.stdout.split(/\r?\n/).map((s) => s.replace(/^\.\//, "")).filter(Boolean);
+          }
+        }
+      } catch {}
+      if (this.context?.key === key) {
+        this.treeFilterFiles = [...new Set(list ?? [])].slice(0, 15000);
+        this.treeFilterLoading = false;
+        asyncCx.notify();
+      }
+    });
+  }
+
+  filteredTreeFiles() {
+    const raw = (this.treeFilter ?? "").trim().toLowerCase();
+    if (!raw || !Array.isArray(this.treeFilterFiles)) return [];
+    const tokens = raw.split(/\s+/).filter(Boolean);
+    const results = [];
+    for (const rel of this.treeFilterFiles) {
+      const lower = rel.toLowerCase();
+      const slash = rel.lastIndexOf("/");
+      const name = slash >= 0 ? rel.slice(slash + 1) : rel;
+      const nameLower = name.toLowerCase();
+      if (!tokens.every((tok) => lower.includes(tok))) continue;
+      let score = 0;
+      for (const tok of tokens) {
+        if (nameLower === tok) score += 80;
+        else if (nameLower.startsWith(tok)) score += 45;
+        else if (nameLower.includes(tok)) score += 25;
+        else score += 10;
+      }
+      score -= rel.length * 0.05;
+      results.push({ path: rel, name, dir: slash >= 0 ? rel.slice(0, slash) : "", score });
+    }
+    return results.sort((a, b) => b.score - a.score || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0)).slice(0, 120);
+  }
+
+  openCreateDialog(isDir, parentDir, cx) {
+    this.closeModals();
+    this.contextMenu = null;
+    const baseDir = typeof parentDir === "string" ? parentDir : (this.selectedFile ? splitPathInfo(this.selectedFile).dir : "");
+    this.createInput = InputState.new({
+      placeholder: isDir ? "folder-name" : "filename.ts (or subdir/file.ts)",
+      value: "",
+    });
+    this.createInput.on("submit", (_e, eventCx) => this.submitCreate(eventCx));
+    this.createInput.on("change", (_e, eventCx) => {
+      if (this.createDialog?.error) {
+        this.createDialog.error = null;
+        eventCx.notify();
+      }
+    });
+    this.createDialog = { isDir, dir: baseDir || "", error: null };
+    this.createInput.focus();
+    cx.notify();
+    cx.timer?.after?.(30, () => {
+      if (!this.closed && this.createDialog) this.createInput?.focus();
+    });
+  }
+
+  submitCreate(cx) {
+    const dialog = this.createDialog;
+    if (!dialog || this.actionPending || !this.root) return;
+    const raw = (this.createInput?.value() ?? "").trim().replace(/^\/+|\/+$/g, "");
+    if (!raw || raw.includes("..") || raw.includes("\0")) {
+      dialog.error = !raw ? "Enter a name." : "Invalid relative path.";
+      cx.notify();
+      return;
+    }
+    const relPath = dialog.dir ? `${dialog.dir}/${raw}` : raw;
+    const fullPath = `${this.root}/${relPath}`;
+    const root = this.root;
+    const on = this.on;
+    this.actionPending = true;
+    dialog.error = null;
+    cx.notify();
+    cx.spawn(async (asyncCx) => {
+      try {
+        const exists = await exec("test", ["-e", fullPath], { on }).catch(() => null);
+        if (exists?.code === 0) throw new Error(`"${relPath}" already exists.`);
+        if (dialog.isDir) {
+          const r = await exec("mkdir", ["-p", fullPath], { on });
+          if (r.code !== 0) throw new Error(r.stderr?.trim() || "Could not create folder.");
+        } else {
+          const slash = fullPath.lastIndexOf("/");
+          if (slash > 0) {
+            await exec("mkdir", ["-p", fullPath.slice(0, slash)], { on });
+          }
+          if (on) await writeRemoteTextFile(fullPath, "", on, null);
+          else await writeTextFile(fullPath, "", null);
+        }
+        for (const anc of getAncestorFolders(relPath)) this.folders.add(anc);
+        if (dialog.isDir) this.folders.add(relPath);
+        this.treeFilterFiles = null;
+        this.closeModals(asyncCx);
+        this.refresh(asyncCx);
+        if (!dialog.isDir) {
+          this.openFileTab(relPath, asyncCx, { permanent: true });
+        }
+      } catch (err) {
+        if (this.createDialog) this.createDialog.error = err?.message || String(err);
+      } finally {
+        this.actionPending = false;
+        asyncCx.notify();
+      }
+    });
+  }
+
+  renderCreateDialog(t) {
+    const dialog = this.createDialog;
+    if (!dialog || !this.createInput) return null;
+    const title = dialog.isDir ? "New folder" : "New file";
+    const where = dialog.dir ? `Inside ${dialog.dir}/` : `In ${this.root?.split(/[\\/]/).pop() || "workspace"}/`;
+    return v_flex()
+      .id("files-create-backdrop")
+      .absolute()
+      .inset_0()
+      .bg(isLightColor(t.background) ? "#00000040" : "#0000008c")
+      .items_center()
+      .justify_center()
+      .p(12)
+      .on_key_down((e, cx) => {
+        if (e.key === "escape") {
+          cx.stop_propagation();
+          this.closeModals(cx);
+        }
+      })
+      .on_mouse_down("left", (_e, cx) => this.closeModals(cx))
+      .on_mouse_down("right", (_e, cx) => this.closeModals(cx))
+      .child(
+        v_flex()
+          .id("files-create-dialog")
+          .w_full()
+          .max_w(300)
+          .p(14)
+          .gap(10)
+          .rounded(10)
+          .bg(t.popover)
+          .border_1()
+          .border_color(t.border)
+          .shadow_lg()
+          .text_size(12.5)
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .on_mouse_down("right", (_e, cx) => cx.stop_propagation())
+          .child(
+            h_flex()
+              .items_center()
+              .child(div().flex_1().font_semibold().text_size(13).text_color(t.foreground).child(title))
+              .child(div().text_size(11).text_color(t.dim).cursor_pointer().hover((s) => s.text_color(t.foreground)).on_click((_e, cx) => this.closeModals(cx)).child("Esc"))
+          )
+          .child(div().truncate().text_size(11.5).text_color(t.muted).child(where))
+          .child(
+            Input.new(this.createInput)
+              .h(30)
+              .px(8)
+              .rounded(6)
+              .border_1()
+              .border_color(dialog.error ? t.blocked || "#e05252" : t.accent || t.input)
+              .bg(t.background)
+              .text_size(12)
+              .text_color(t.foreground)
+          )
+          .when(Boolean(dialog.error), (el) => el.child(div().text_size(11).text_color(t.blocked || "#e05252").child(dialog.error)))
+          .child(
+            h_flex()
+              .justify_end()
+              .gap(8)
+              .pt(4)
+              .child(
+                h_flex()
+                  .id("files-create-cancel")
+                  .h(26)
+                  .px(10)
+                  .items_center()
+                  .rounded(6)
+                  .border_1()
+                  .border_color(t.border)
+                  .bg(t.raised)
+                  .text_color(t.foreground)
+                  .cursor_pointer()
+                  .hover((s) => s.bg(t.hover))
+                  .on_click((_e, cx) => this.closeModals(cx))
+                  .child("Cancel")
+              )
+              .child(
+                h_flex()
+                  .id("files-create-confirm")
+                  .h(26)
+                  .px(10)
+                  .items_center()
+                  .rounded(6)
+                  .border_1()
+                  .border_color(t.solid || t.accent)
+                  .bg(t.solid || t.accent)
+                  .text_color(t.solid_foreground || "#000000")
+                  .cursor_pointer()
+                  .hover((s) => s.opacity(0.88))
+                  .on_click((_e, cx) => this.submitCreate(cx))
+                  .child(this.actionPending ? "Creating…" : "Create")
+              )
+          )
+      );
+  }
+
+  renderGitBadge(mark, t) {
+    const color = { added: t.ansi2, conflict: t.ansi1, modified: t.ansi3 }[mark.kind] ?? t.muted;
+    return div().flex_none().w(14).text_size(11).font_semibold().text_color(color).text_center().tooltip(mark.label).child(mark.text);
+  }
+
+  renderFilteredFiles(t) {
+    if (this.treeFilterLoading && !this.treeFilterFiles) {
+      return [div().p(8).text_size(12).text_color(t.dim).child("Indexing project files…")];
+    }
+    const items = this.filteredTreeFiles();
+    if (!items.length) {
+      return [div().p(8).text_size(12).text_color(t.dim).child(`No project files match "${this.treeFilter.trim()}"`)];
+    }
+    const light = isLightColor(t.background);
+    return items.map((item, idx) => {
+      const mark = this.marks[item.path];
+      const isSelected = this.selectedFile === item.path;
+      return h_flex()
+        .id(`ff-${idx}`)
+        .h(28)
+        .flex_none()
+        .px(8)
+        .gap(7)
+        .items_center()
+        .rounded(7)
+        .cursor_pointer()
+        .when(isSelected, (el) => el.bg(t.selected))
+        .hover((s) => s.bg(isSelected ? t.selected : t.hover))
+        .on_click((event, cx) => this.openFileTab(item.path, cx, { permanent: event.click_count >= 2 }))
+        .child(image(fileIconPath(item.name, light)).size(14).flex_none())
+        .child(div().flex_none().max_w(190).truncate().font_medium().text_color(t.foreground).child(item.name))
+        .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(isSelected ? t.muted : t.dim).child(item.dir))
+        .when(Boolean(mark), (el) => el.child(this.renderGitBadge(mark, t)));
+    });
   }
 
   /**
@@ -6464,6 +7145,31 @@ export default class FileEditor extends View {
   renderFilesPane(cx) {
     this.syncActiveFileSelection(cx, false);
     const t = theme();
+    const focusSearchReq = shared("file-editor.focusSearch");
+    if (
+      this.paneRole !== "explorer" &&
+      focusSearchReq?.at > (this.lastFocusSearchAt ?? 0) &&
+      Date.now() - focusSearchReq.at < 3000
+    ) {
+      this.lastFocusSearchAt = focusSearchReq.at;
+      this.sections.search = true;
+      cx.timer?.after?.(20, () => {
+        if (!this.closed) this.searchInput?.focus();
+      });
+    }
+    const focusExplorerReq = shared("file-editor.focusExplorer");
+    if (
+      this.paneRole !== "search" &&
+      focusExplorerReq?.at > (this.lastFocusExplorerAt ?? 0) &&
+      Date.now() - focusExplorerReq.at < 3000
+    ) {
+      this.lastFocusExplorerAt = focusExplorerReq.at;
+      this.sections.explorer = true;
+      cx.timer?.after?.(20, () => {
+        if (!this.closed) (this.treeFilterInput ?? this.filesFocusHandle)?.focus();
+      });
+    }
+
     const activeTabs = (spaces() || []).find((s) => s.active)?.tabs ?? [];
     const editorTabIds = new Set(
       (panes() || []).filter((pane) => pane.mod === "file-editor").map((pane) => pane.tab)
@@ -6473,91 +7179,201 @@ export default class FileEditor extends View {
         .map((preview) => preview.entry?.file)
         .filter((file) => typeof file === "string" && file.length > 0)
     );
+    const docked = this.paneRole === "explorer" || this.paneRole === "search";
+    const projectLabel = this.root?.split(/[\\/]/).pop() ?? "";
+    const toolBtn = (id, iconPath, tip, action) =>
+      h_flex()
+        .id(id)
+        .w(24)
+        .h(24)
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .rounded(5)
+        .cursor_pointer()
+        .text_color(t.muted)
+        .hover((s) => s.bg(t.hover).text_color(t.foreground))
+        .tooltip(tip)
+        .accessibility_label(tip)
+        .on_click((_e, eventCx) => {
+          eventCx.stop_propagation();
+          action(eventCx);
+        })
+        .child(typeof iconPath === "string" ? svg(iconPath).size(13) : iconPath);
+
+    const filtering = Boolean(this.treeFilter?.trim());
+    const explorerTree = v_flex()
+      .flex_1()
+      .min_h(0)
+      .child(
+        h_flex()
+          .flex_none()
+          .px(8)
+          .pt(6)
+          .pb(2)
+          .gap(6)
+          .items_center()
+          .child(
+            h_flex()
+              .flex_1()
+              .min_w(0)
+              .h(28)
+              .px(8)
+              .gap(6)
+              .items_center()
+              .rounded(6)
+              .border_1()
+              .border_color(filtering ? t.accent : t.border)
+              .bg(t.background)
+              .child(svg("mods/file-editor/search.svg").size(12).flex_none().text_color(t.dim))
+              .child(Input.new(this.treeFilterInput).flex_1().h_full().text_size(12).text_color(t.foreground))
+              .when(filtering, (el) =>
+                el.child(
+                  h_flex()
+                    .id("files-filter-clear")
+                    .w(18)
+                    .h(18)
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .rounded(4)
+                    .cursor_pointer()
+                    .text_color(t.dim)
+                    .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                    .tooltip("Clear filter")
+                    .accessibility_label("Clear filter")
+                    .on_click((_e, eventCx) => {
+                      eventCx.stop_propagation();
+                      this.clearTreeFilter(eventCx);
+                    })
+                    .child(svg("mods/file-editor/close.svg").size(10))
+                )
+              )
+          )
+      )
+      .child(
+        v_flex()
+          .id("files-tree")
+          .flex_1()
+          .min_h(0)
+          .overflow_y_scrollbar()
+          .p(6)
+          .on_mouse_down("left", () => {
+            this.filesFocusHandle?.focus();
+          })
+          .children(filtering ? this.renderFilteredFiles(t) : this.rows("", 0, [], t))
+          .when(!filtering && (Boolean(this.error) || !this.entries.get("")?.length), (el) =>
+            el.child(
+              div()
+                .p(8)
+                .text_size(12)
+                .text_color(t.dim)
+                .child(this.error || (this.loading ? "Loading files…" : this.root ? "No files in this folder. Use + to create one." : "Focus a project space to browse its files."))
+            )
+          )
+          .when(!filtering && this.limited, (el) =>
+            el.child(div().p(8).text_size(11).text_color(t.dim).child("File list limited to 500 entries per folder and 5,000 total"))
+          )
+      );
 
     return v_flex()
-      .id("files")
+      .id(`files-${this.paneRole}`)
       .relative()
       .size_full()
       .min_h(0)
-      .rounded(10)
       .overflow_hidden()
-      .bg(t.background)
-      .border_1()
-      .border_color(t.border)
+      .when(docked, (el) => el.bg(t.chrome).border_l(1).border_color(t.border))
+      .when(!docked, (el) => el.rounded(10).bg(t.background).border_1().border_color(t.border))
       .text_color(t.foreground)
       .text_size(13)
       .track_focus(this.filesFocusHandle)
       .key_context("FilesPane")
-      .on_action("file-editor.search", (_event, cx) => this.focusSearch(cx))
-      .on_mouse_down("right", (event, cx) => this.openRowContextMenu(event, cx))
-      .on_key_down((event, cx) => this.handleFilesKeyDown(event, cx))
-      .child(
-        renderSidebarSectionHeader({
-          id: "files-section-explorer",
-          label: "EXPLORER",
-          open: this.sections.explorer,
-          t,
-          onToggle: (cx) => this.toggleSection("explorer", cx),
-          trailing: h_flex()
-            .gap(4)
-            .items_center()
-            .child(
-              div()
-                .max_w(130)
-                .truncate()
-                .text_size(10.5)
-                .text_color(t.dim)
-                .child(this.root?.split(/[\\/]/).pop() ?? "")
-            )
-            .child(
-              h_flex()
-                .id("files-explorer-search")
-                .w(20)
-                .h(20)
-                .flex_none()
-                .items_center()
-                .justify_center()
-                .rounded(4)
-                .cursor_pointer()
-                .hover((s) => s.bg(t.hover).text_color(t.foreground))
-                .text_color(t.dim)
-                .tooltip("Search files (Cmd+Shift+F)")
-                .on_click((_event, cx) => {
-                  cx.stop_propagation();
-                  this.focusSearch(cx);
-                })
-                .child(svg("mods/file-editor/search.svg").size(12))
-            ),
-        })
-      )
-      .when(this.sections.explorer, (el) =>
-        el.child(
-          v_flex()
-            .id("files-tree")
-            .flex_1()
-            .min_h(0)
-            .overflow_y_scrollbar()
-            .p(6)
-            .on_mouse_down("left", (_event, _cx) => {
-              this.filesFocusHandle?.focus();
-            })
-            .children(this.rows("", 0, [], t))
-            .when(Boolean(this.error) || !this.entries.get("")?.length, (el) =>
-              el.child(
-                div()
-                  .p(8)
-                  .text_size(12)
-                  .text_color(t.dim)
-                  .child(this.error || (this.loading ? "Loading files…" : this.root ? "No files" : "No folder"))
+      .on_action("file-editor.search", (_event, eventCx) => {
+        if (this.paneRole === "explorer") {
+          setShared("file-editor.focusSearch", { at: Date.now() });
+          run("layout.select", { stack: "panel-body", child: "project-search" });
+          run("layout.show", { id: "panel" });
+        } else {
+          this.focusSearch(eventCx);
+        }
+      })
+      .on_mouse_down("right", (event, eventCx) => {
+        if (this.paneRole !== "search") this.openRowContextMenu(event, eventCx);
+      })
+      .on_key_down((event, eventCx) => this.handleFilesKeyDown(event, eventCx))
+      .when(this.paneRole === "explorer", (el) =>
+        el
+          .child(
+            h_flex()
+              .h(42)
+              .flex_none()
+              .px(12)
+              .gap(6)
+              .items_center()
+              .border_b(1)
+              .border_color(t.border)
+              .child(svg("mods/file-editor/file.svg").size(14).flex_none().text_color(t.muted))
+              .child(div().flex_none().font_semibold().child("Explorer"))
+              .when(Boolean(projectLabel), (h) =>
+                h.child(div().min_w(0).truncate().px(6).py(2).rounded(4).border_1().border_color(t.border).text_size(10.5).text_color(t.muted).child(projectLabel))
               )
-            )
-            .when(this.limited, (el) =>
-              el.child(div().p(8).text_size(11).text_color(t.dim).child("File list limited to 500 entries per folder and 5,000 total"))
-            )
-        )
+              .child(div().flex_1())
+              .child(toolBtn("files-new-file", "mods/git/icons/plus.svg", "New file", (c) => this.openCreateDialog(false, "", c)))
+              .child(toolBtn("files-new-folder", "mods/git/icons/folder.svg", "New folder", (c) => this.openCreateDialog(true, "", c)))
+              .child(toolBtn("files-collapse-all", "mods/file-editor/chevron-right.svg", "Collapse all folders", (c) => this.collapseAllFolders(c)))
+              .child(toolBtn("files-refresh", "mods/file-editor/refresh.svg", "Refresh explorer", (c) => { this.treeFilterFiles = null; this.refresh(c); }))
+          )
+          .child(explorerTree)
       )
-      .child(renderSearchSection(this, t))
+      .when(this.paneRole === "search", (el) =>
+        el
+          .child(
+            h_flex()
+              .h(42)
+              .flex_none()
+              .px(12)
+              .gap(6)
+              .items_center()
+              .border_b(1)
+              .border_color(t.border)
+              .child(svg("mods/file-editor/search.svg").size(14).flex_none().text_color(t.muted))
+              .child(div().flex_none().font_semibold().child("Search"))
+              .when(Boolean(projectLabel), (h) =>
+                h.child(div().min_w(0).truncate().px(6).py(2).rounded(4).border_1().border_color(t.border).text_size(10.5).text_color(t.muted).child(projectLabel))
+              )
+              .child(div().flex_1())
+              .when(Boolean(this.search?.query), (h) =>
+                h.child(toolBtn("search-clear-all", "mods/file-editor/close.svg", "Clear search", (c) => {
+                  this.restoreSearchInputs({ query: "", replace: this.search.replace, replaceOpen: this.search.replaceOpen });
+                  this.handleSearchInputChange(c);
+                }))
+              )
+              .child(toolBtn("search-refresh-run", "mods/file-editor/refresh.svg", "Re-run search", (c) => this.runSearchNow(c)))
+          )
+          .child(renderSearchSection(this, t, { standalone: true }))
+      )
+      .when(this.paneRole === "combined", (el) =>
+        el
+          .child(
+            renderSidebarSectionHeader({
+              id: "files-section-explorer",
+              label: "Explorer",
+              open: this.sections.explorer,
+              t,
+              onToggle: (eventCx) => this.toggleSection("explorer", eventCx),
+              trailing: h_flex()
+                .gap(4)
+                .items_center()
+                .child(div().max_w(130).truncate().text_size(10.5).text_color(t.dim).child(projectLabel))
+                .child(toolBtn("files-new-file-c", "mods/git/icons/plus.svg", "New file", (c) => this.openCreateDialog(false, "", c)))
+                .child(toolBtn("files-explorer-search", "mods/file-editor/search.svg", "Search files (Cmd+Shift+F)", (c) => this.focusSearch(c))),
+            })
+          )
+          .when(this.sections.explorer, (e) => e.child(explorerTree))
+          .child(renderSearchSection(this, t))
+      )
       .when(Boolean(this.contextMenu), (el) => el.child(this.renderRowContextMenu(t)))
+      .when(Boolean(this.createDialog), (el) => el.child(this.renderCreateDialog(t)))
       .when(Boolean(this.renameDialog), (el) => el.child(this.renderRenameDialog(t)))
       .when(Boolean(this.deleteDialog), (el) => el.child(this.renderDeleteDialog(t)))
       .when(Boolean(this.replaceDialog), (el) => el.child(this.renderReplaceDialog(t)));

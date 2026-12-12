@@ -635,7 +635,7 @@ export default class GitGraph extends View {
    * @param {string} path Repository-relative file path.
    * @param {import("./gpui-kit.js").ViewContext} cx
    */
-  openFileInEditor(path, cx) {
+  openFileInEditor(path, cx, line = null) {
     if (this.fileEditorAvailable !== true) {
       notify({
         title: "file-editor mod required",
@@ -647,6 +647,7 @@ export default class GitGraph extends View {
     const root = this.root;
     if (!root) return;
     const normPath = path.startsWith(root + "/") ? path.slice(root.length + 1) : path;
+    const targetLine = Number.isInteger(line) && line >= 1 ? line : null;
 
     const activeTabs = spaces().find((space) => space.active)?.tabs ?? [];
     const editorTabIds = new Set(
@@ -657,6 +658,14 @@ export default class GitGraph extends View {
     const sharedTabs = shared("file-editor.openTabs");
     const openTabs = sharedTabs && typeof sharedTabs === "object" ? sharedTabs : {};
     const target = fileEditorTabTarget(root, normPath, activeTabs, openTabs, editorTabIds);
+    if (targetLine && target.fileKey) {
+      setShared("file-editor.pendingGoto", {
+        fileKey: target.fileKey,
+        line: targetLine,
+        column: 1,
+        timestamp: Date.now(),
+      });
+    }
 
     if (target.existingTabId) {
       run("tab.select", { id: target.existingTabId });
@@ -671,6 +680,7 @@ export default class GitGraph extends View {
     const tabProps = { folder: root, file: normPath };
     const on = this.on ?? this.diffOn;
     if (on) tabProps.on = on;
+    if (targetLine) tabProps.goto = { line: targetLine, column: 1 };
     run("tab.new", { name: target.tabName, mod: FILE_EDITOR_MOD, props: tabProps });
     cx.notify();
   }
@@ -1386,7 +1396,10 @@ export default class GitGraph extends View {
                   .hover((s) => s.bg(color(t.hover)))
                   .text_color(color(t.dim))
                   .tooltip("Open in file editor")
-                  .on_click((_e, cx) => this.openFileInEditor(path, cx))
+                  .on_click((_e, cx) => {
+                    const jump = (this.diffRows ?? []).find((r) => r.kind === "+" || r.kind === "-")?.newLine ?? null;
+                    this.openFileInEditor(path, cx, jump);
+                  })
               )
               .when(this.fileEditorAvailable !== true, (btn) =>
                 btn

@@ -2,7 +2,7 @@
 
 Orca for Herdr with the original status-bar usage strip, no usage bars in the left sidebar, and no Excalidraw tab-bar button or shortcut. Detailed Git Graph opens Werlang’s graph in a full-size tab, reusing the named tab in the current space. Both plugins include Git write actions; use their confirmations carefully. Werlang’s optional cleanup action launches OpenCode. Other Orca features stay in place. The shared tab bar keeps Excalidraw visible in layouts that do not set this option.
 
-The active layout is `layouts/orca-personal-insights.json`; `orca-personal.json` is also available. `mods/` holds the bundled plugins, `themes/oled-dark.json` provides the OLED-dark palette, and `keys.json` contains layout-specific shortcuts. No credentials, session logs, or application state are included.
+The active code-editor layout is `layouts/orca-code.json`; `orca-personal-insights.json` and `orca-personal.json` remain intact and switchable from the command palette (`Cmd+Shift+P`, "layout"). `mods/` holds the bundled plugins, `themes/oled-dark.json` provides the OLED-dark palette, and `keys.json` contains layout-specific shortcuts. No credentials, session logs, or application state are included.
 
 The OLED palette uses black terminals and canvas, near-black chrome, readable gray text, and blue accents. Files and Changes buttons follow the layout’s panel slots, regardless of another machine’s welcome-screen panel preferences.
 
@@ -11,9 +11,9 @@ The OLED palette uses black terminals and canvas, near-black chrome, readable gr
 Requires Herdr, Git, Node, and authenticated `gh` for GitHub panels. Optional Orca integrations require their respective CLIs. Back up any existing folders with matching names before copying.
 
 1. Copy `mods/`, `layouts/`, and `themes/` into `~/.config/herdr-app/`, preserving their structure. These folders include third-party dependencies; review existing copies before replacing them.
-2. Merge the `layout:orca-personal` and `layout:orca-personal-insights` sections from `keys.json` into your app’s `keys.json`, preserving other bindings.
+2. Merge the `layout:orca-code`, `layout:orca-personal`, and `layout:orca-personal-insights` sections from `keys.json` into your app’s `keys.json`, preserving other bindings.
 3. Run `rtk proxy herdr-app check ~/.config/herdr-app/mods/<name>` for each copied mod.
-4. Run `rtk proxy herdr-app do layout.switch '{"name":"orca-personal-insights"}'`.
+4. Run `rtk proxy herdr-app do layout.switch '{"name":"orca-code"}'`.
 
 ## Verify
 
@@ -37,11 +37,20 @@ File Editor shortcuts on Mac:
 | Option+Up/Down | Move selected lines |
 | Option+Shift+Up/Down | Duplicate selected lines |
 | Cmd+Shift+K | Delete selected lines |
+| Cmd+J | Join selected lines, or join the current line with the next |
+| Cmd+Shift+D | Duplicate the selection, or duplicate the current line |
 | Cmd+/ | Toggle line comments in languages with a supported line-comment prefix |
 | Cmd+D | Select the word at the cursor, then jump to its next match |
 | Cmd+Shift+L | Highlight matches for the selection or current word in Find |
 | Cmd+\ | Split editor right |
 | Option+Z | Toggle word wrap |
+| Cmd+] / Cmd+[ | Indent / outdent selected lines |
+| Cmd+Shift+O | Go to symbol (outline of functions, classes, headings) |
+| Cmd+Alt+B | Toggle Git blame view (click a line to jump back to it) |
+
+The editor header shows breadcrumbs: folder segments (click to copy the path) and the symbol at the cursor (click to open Go to Symbol).
+
+File Editor detects tabs and space indentation from the saved file when opening the code buffer. The fallback is two spaces.
 
 The bundled File Editor is based on upstream commit `dca76d006882bfc4f1303bf36ec7ee6cb1cef933`. [Upstream File Editor](https://github.com/werlang/herdr-file-editor)
 
@@ -55,9 +64,23 @@ Installed through the upstream installer from https://github.com/GaganSD/coding-
 
 Files now uses Better Files; the Search icon opens Better Search (also Cmd+Alt+P). PRs opens Branch PR; Issues and the sidebar Issues link open Branch Issue. The installed Issues provider is GitHub, preserving this machine’s existing choice. Orca’s sidebar, tab bar, resource meter, status usage and both graph plugins remain in place. Branch PR requires authenticated `gh`; GitHub Issues uses the same login. The bundled helper binaries were built for this Mac; rebuild them using the upstream recipes when installing on a different platform.
 
+## Orca Code (VS Code / Zed mode)
+
+`orca-code` keeps Spaces and Agents pinned in a resizable left sidebar, runs a flush full-bleed editor and terminal center workspace with terminal `Cmd+Click` file-to-editor jumping (including `:line:column` coordinates), and docks resizable **Files** (Explorer with inline filter + New File / New Folder), **Search** (full-height project ripgrep search and replace), and **Git** panels on the right.
+
+| Shortcut | Action |
+| --- | --- |
+| Cmd+P | Quick Open project files (recent/open first, path tokens, `:line[:col]` jump, Shift+Enter splits right) |
+| Cmd+Alt+P | Search everything (files `/`, project text `%`, tabs, agents `@`, commands `>`, PRs `#`, issues `$`) |
+| Cmd+Shift+F | Open and focus full-height Project Search and Replace |
+| Cmd+Shift+E | Toggle / focus File Explorer |
+| Ctrl+Shift+G | Toggle / focus Git Controls |
+| Cmd+\ | Split active editor or terminal right |
+| Cmd+W | Close tab immediately on clean editor/diff tabs (confirms on unsaved file edits or live terminals) |
+
 ## Git Controls
 
-Git Controls is the source-control panel, based on the `git` mod from https://github.com/s16777216/herdr-git. The personal layouts show Git Controls in the toolbar and retain Better Changes for re-enabling. Commit details group files into folders, and clicking a file opens its diff in a main-workspace tab. The plugin handles staging, commits, discard, sync, branch selection, stash actions, hunks and the commit graph. Upstream docs and license are in `licenses/git-controls/`.
+Git Controls is the source-control panel, based on the `git` mod from https://github.com/s16777216/herdr-git. The personal layouts show Git Controls in the toolbar and retain Better Changes for re-enabling. Commit details group files into folders, and clicking a file opens its diff in a main-workspace tab (with a **Unified / Split** diff toggle, **Open file** button, and double-click on any diff line to jump straight to that line in File Editor). Changed files in Source Control and Commit Details also provide hover, right-click, and `o` keyboard actions to open directly in File Editor. The commit box supports multiline commit messages (`Enter` for body lines, `Cmd+Enter` to commit), an **Amend** toggle that prefills the last commit message, a clickable **Stash (N)** pill, and `/` filtering for both changed files and commit history. Upstream docs and license are in `licenses/git-controls/`.
 
 Better Changes is restored to upstream 2.7.0 code and behavior. Only `mod.json` placement remains `none` because the layouts already provide its slot. All custom source-control menus, operation forms and their tests have been removed. Detailed Git Graph remains available from the left sidebar.
 

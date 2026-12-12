@@ -6,10 +6,10 @@ import { v_flex } from "gpui-base";
 import { props, closeOverlay, notify, theme, run, setShared } from "herdr";
 import { menuFor } from "./git.js";
 import * as K from "./kit.js";
-import { perform, openDialog } from "./act.js";
+import { perform, openDialog, openFileInEditor } from "./act.js";
 
 // Rows drawn in the danger color.
-const danger = (a) => a.type.startsWith("delete") || a.type === "stashDrop";
+const danger = (a) => a.type.startsWith("delete") || a.type === "stashDrop" || a.type === "discard";
 // A glyph of this mod, or another mod's icon by its path (Herdr's own Changes icon).
 export const icon = (name) => (name.includes("/") ? name : `mods/git/icons/${name}.svg`);
 
@@ -37,6 +37,12 @@ export class Menu {
       cx.write_to_clipboard(a.text);
       closeOverlay(overlay);
       notify({ title: "Copied", body: a.text, level: "success", timeout: 2000 });
+    } else if (a.type === "editFile") {
+      closeOverlay(overlay);
+      openFileInEditor({ root: ctx?.root ?? a.root, on: ctx?.on ?? a.on, path: a.path, line: a.line ?? null });
+    } else if (a.type === "openFileDiff") {
+      closeOverlay(overlay);
+      setShared("git-controls.openDiff", { root: ctx?.root, on: ctx?.on, path: a.path, group: a.group, at: Date.now() });
     } else if (a.type === "fetchAll") {
       // The graph showing that Manygit list runs it, with its per-row progress.
       closeOverlay(overlay);

@@ -2,13 +2,13 @@
 // commit) for the focused pane's repository, or `props.folder` when opened as
 // a pane. Labels take double-clicks (checkout) and right-clicks (menus).
 import { div, svg, PathBuilder } from "gpui-kit";
-import { v_flex, h_flex, Scrollbar, v_virtual_list, VirtualListScrollHandle } from "gpui-base";
+import { v_flex, h_flex, InputState, Input, Scrollbar, v_virtual_list, VirtualListScrollHandle } from "gpui-base";
 import { spaces, panes, focused, run, watchFolder, readTextFile, theme, settings, props, shared, setShared, openOverlay, home, notify, knownAgents, updates, nextCommand } from "herdr";
 import { exec } from "./kit.js";
 import { layoutLanes } from "./lanes.js";
 import { READ, STATUS, UNCOMMITTED, LABEL, logArgs, parseLog, parseStatus, parseBranches, withUncommitted, labelsOf, hitLabel,
-  menuFor, menuHeight, fileArgs, joinFiles, diffRows, dialogFor } from "./git.js";
-import { perform, openDialog } from "./act.js";
+  menuFor, menuHeight, fileArgs, joinFiles, diffRows, splitDiffRows, filterCommits, dialogFor } from "./git.js";
+import { perform, openDialog, openFileInEditor } from "./act.js";
 import { Changes, buildTree, compactTree, flattenTree, statusColor } from "./changes.js";
 import { REFS } from "./branches.js";
 import { parseGroups, parseAheadBehind, parseStashes, STASH_LIST, operationOf } from "./scm.js";
@@ -245,6 +245,15 @@ export class Graph {
         cx.notify();
       }
     });
+    this.diffSplit = localStorage.getItem("git.diffMode") === "split";
+    this.lastClickedDiffLine = null;
+    this.commitFilterOpen = false;
+    this.commitFilter = "";
+    this.commitFiltering = false;
+    this.commitFilterInput = InputState.new({ placeholder: "Filter commits by message, author, ref or SHA…" });
+    this.commitFilterInput.on("change", (_e, cx) => { this.commitFilter = this.commitFilterInput.value(); cx.notify(); });
+    this.commitFilterInput.on("focus", (_e, cx) => { this.commitFiltering = true; cx.notify(); });
+    this.commitFilterInput.on("blur", (_e, cx) => { this.commitFiltering = false; cx.notify(); });
     const split = Number(localStorage.getItem("split"));
     this.split = split >= SPLIT.min && split <= SPLIT.max ? split : SPLIT.initial;
     this.changes = new Changes(this); this.changes.init(cx);
@@ -730,7 +739,14 @@ export class Graph {
       if (seq !== this.fileDiffSeq) return;
       let hunk = -1;
       for (const r of rows) if (r.kind === "@") r.hunk = ++hunk;
-      this.fileDiff = { text, rows, hunks: !full && file?.status === "M" && !file.untracked && text !== null && hunk >= 0,
+      const splitRows = splitDiffRows(rows) ?? [];
+      const firstHunkHeader = rows.find((r) => r.kind === "@")?.text ?? "";
+      const hunkMatch = /^@@ -\d+(?:,\d+)? \+(\d+)/.exec(firstHunkHeader);
+      const firstChanged = rows.find((r) => r.kind === "+")?.number
+        ?? splitRows.find((r) => r.kind === "pair" && (r.right || r.left))?.line
+        ?? (hunkMatch ? Number(hunkMatch[1]) : 1);
+      this.fileDiff = { text, rows, splitRows, firstLine: firstChanged,
+        hunks: !full && file?.status === "M" && !file.untracked && text !== null && hunk >= 0,
         width: rows.reduce((width, r) => Math.max(width, r.text.length * 6.6 + 60 + (r.kind === "@" ? 2 * (HUNK_BUTTON.w + HUNK_BUTTON.gap) : 0)), 300) };
       cx.notify();
     });
@@ -738,11 +754,23 @@ export class Graph {
 
   hunkButtons() { return this.diffFile?.group === "staged" ? ["Unstage hunk"] : ["Stage hunk", "Discard hunk"]; }
 
-  // A click on an @@ row: the press position says which of its buttons, if any.
+  // A click on an @@ row hits a hunk action pill; double-clicking any diff line opens File Editor at that line.
   hunkClicked(key, cx) {
     const press = this.diffPress; this.diffPress = null;
-    const fd = this.fileDiff, d = this.diffFile, row = fd?.rows[Number(key)];
-    if (!fd?.hunks || !d || row?.kind !== "@" || !press || !this.ctx) return;
+    const fd = this.fileDiff, d = this.diffFile;
+    if (!fd || !d) return;
+    const activeRows = this.diffSplit ? fd.splitRows : fd.rows;
+    const row = activeRows?.[Number(key)];
+    if (!row) return;
+    const rowLine = row.kind === "pair"
+      ? (row.line ?? row.right?.number ?? row.left?.number ?? null)
+      : (row.newLine ?? row.oldLine ?? row.newStart ?? row.number ?? null);
+    if (rowLine) this.lastClickedDiffLine = rowLine;
+    if (press?.count >= 2 && row.kind !== "@") {
+      openFileInEditor({ root: this.root, on: this.on, path: d.path, line: rowLine ?? fd.firstLine ?? 1 });
+      return;
+    }
+    if (!fd.hunks || row.kind !== "@" || !press || !this.ctx) return;
     const slot = Math.floor((press.x - HUNK_BUTTON.x) / (HUNK_BUTTON.w + HUNK_BUTTON.gap));
     const label = this.hunkButtons()[slot];
     if (!label || press.x - HUNK_BUTTON.x - slot * (HUNK_BUTTON.w + HUNK_BUTTON.gap) > HUNK_BUTTON.w) return;
@@ -786,12 +814,30 @@ export class Graph {
     return { x: o.x + 16 * u, y: o.y + (region === "changes" ? 42 + 44 : 42 + this.topHeight() + DIVIDER + 60) * u };
   }
 
+  toggleCommitFilter(cx, forceOpen = null) {
+    const next = forceOpen !== null ? forceOpen : !this.commitFilterOpen;
+    this.commitFilterOpen = next;
+    if (!next) {
+      this.commitFilter = "";
+      this.commitFilterInput.set_value("");
+    } else {
+      this.commitFilterInput.focus();
+      cx?.timer?.after?.(20, () => this.commitFilterInput?.focus());
+    }
+    cx.notify();
+  }
+
   onKey(e, cx) {
     const done = () => { cx.stop_propagation(); cx.notify(); };
     if (this.branchList) { if (e.key === "escape") { this.branchList.close(cx); cx.stop_propagation(); } return; }
-    // The commit box keeps its own keys (⌘⏎ commits); Esc there goes back to the list.
-    if (this.changes.typing) {
-      if (e.key === "escape") { this.region = "changes"; this.handle.focus(); done(); }
+    if (this.changes.typing || this.changes.filtering || this.commitFiltering) {
+      if (e.key === "escape") {
+        if (this.changes.filtering) this.changes.toggleFilter(cx, false);
+        if (this.commitFiltering) this.toggleCommitFilter(cx, false);
+        this.region = this.commitFiltering ? "bottom" : "changes";
+        this.handle.focus();
+        done();
+      }
       return;
     }
     const m = e.modifiers ?? {};
@@ -836,6 +882,8 @@ export class Graph {
     }]));
     keys.c = () => c.input.focus();
     keys.m = () => { this.keepRegion = true; c.openMenu(this.menuAt("changes")); };
+    keys["/"] = () => c.toggleFilter(cx, true);
+    if (item?.file && item.file.status !== "D") keys.o = () => c.editInEditor(item.file);
     K.navKey(e, cx, {
       count: items.length, index,
       set: (i) => { if (i === index) return; const x = items[i]; this.cur.changes = { id: x.id, next: items[i + 1]?.id, index: i }; },
@@ -859,7 +907,7 @@ export class Graph {
         if (to && this.selected && this.selected !== to.hash) this.show(to, cx);
       },
       enter: () => (commit ? this.pick(commit, cx) : index >= 0 && this.loadMore(cx)),
-      keys: commit ? { m: () => this.commitMenu(commit) } : {},
+      keys: { ...(commit ? { m: () => this.commitMenu(commit) } : {}), "/": () => this.toggleCommitFilter(cx, true) },
     });
   }
 
@@ -1091,25 +1139,41 @@ export class Graph {
     const segment = (id, text, tip, on, action) => div().id(id).h(22).px(8).flex().items_center().rounded(4).cursor_pointer()
       .bg(on ? t.raised : t.background).text_color(on ? t.foreground : t.muted).when(on, (e) => e.border_1().border_color(t.border))
       .hover((s) => s.text_color(t.foreground)).tooltip(tip).accessibility_label(tip).on_click(action).child(text);
-    // The history's heading: its glyph in the 16px gutter column the changes groups use (x 16), then the controls.
-    return h_flex().h(36).flex_none().pl(16).pr(8).gap(8).items_center().when(!collapsed, (e) => e.border_b(1).border_color(t.border))
-      .when(collapsed, (e) => e.cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.toggleGraphCollapsed(cx)))
-      .child(div().w(16).flex_none().flex().justify_center().text_color(t.muted).child(svg(icon("graph")).size(12)))
-      .when(collapsed, (e) => e.child(div().text_size(K.SIZE.body).font_medium().text_color(t.muted).child("Graph")))
-      .when(!collapsed, (e) => e
-        .child(h_flex().p(2).gap(2).rounded(6).bg(t.background).border_1().border_color(t.border)
-          .child(segment("graph-all", "All", "Every branch", this.all, (_e, cx) => this.setScope(true, cx)))
-          .child(segment("graph-current", "Current", "The current branch only", !this.all, (_e, cx) => this.setScope(false, cx))))
-        .child(h_flex().id("graph-remotes").min_w(0).h(26).px(8).gap(8).items_center().rounded(6).cursor_pointer().text_color(t.muted)
-          .hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip(this.remotes ? "Hide remote branches" : "Show remote branches")
-          .accessibility_label("Show remote branches").on_click((_e, cx) => this.setRemotes(cx))
-          .child(div().size(14).rounded(4).border_1().border_color(this.remotes ? t.accent : t.input).when(this.remotes, (e) => e.bg(t.accent)).flex().items_center().justify_center()
-            .flex_none().when(this.remotes, (e) => e.child(svg(icon("check")).size(10).text_color(t.accent_foreground))))
-          // ponytail: narrow panels (368px, wide mono UI fonts) truncate instead of overflowing
-          .child(div().min_w(0).truncate().child("Remotes"))))
-      .child(div().flex_1())
-      .child(K.iconButton(t, "graph-collapse", collapsed ? "chevron-right" : "chevron-down", (_e, cx) => this.toggleGraphCollapsed(cx),
-        { tip: collapsed ? "Expand graph" : "Collapse graph", size: 12 }).size(22));
+    const showFilter = !collapsed && (this.commitFilterOpen || Boolean(this.commitFilter.trim()));
+    return v_flex().flex_none()
+      .child(h_flex().h(36).flex_none().pl(16).pr(8).gap(8).items_center().when(!collapsed, (e) => e.border_b(1).border_color(t.border))
+        .when(collapsed, (e) => e.cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.toggleGraphCollapsed(cx)))
+        .child(div().w(16).flex_none().flex().justify_center().text_color(t.muted).child(svg(icon("graph")).size(12)))
+        .when(collapsed, (e) => e.child(div().text_size(K.SIZE.body).font_medium().text_color(t.muted).child("Graph")))
+        .when(!collapsed, (e) => e
+          .child(h_flex().p(2).gap(2).rounded(6).bg(t.background).border_1().border_color(t.border)
+            .child(segment("graph-all", "All", "Every branch", this.all, (_e, cx) => this.setScope(true, cx)))
+            .child(segment("graph-current", "Current", "The current branch only", !this.all, (_e, cx) => this.setScope(false, cx))))
+          .child(h_flex().id("graph-remotes").min_w(0).h(26).px(8).gap(8).items_center().rounded(6).cursor_pointer().text_color(t.muted)
+            .hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip(this.remotes ? "Hide remote branches" : "Show remote branches")
+            .accessibility_label("Show remote branches").on_click((_e, cx) => this.setRemotes(cx))
+            .child(div().size(14).rounded(4).border_1().border_color(this.remotes ? t.accent : t.input).when(this.remotes, (e) => e.bg(t.accent)).flex().items_center().justify_center()
+              .flex_none().when(this.remotes, (e) => e.child(svg(icon("check")).size(10).text_color(t.accent_foreground))))
+            .child(div().min_w(0).truncate().child("Remotes"))))
+        .child(div().flex_1())
+        .when(!collapsed, (e) => e.child(K.iconButton(t, "graph-filter-toggle", "mods/file-editor/search.svg", (_e, cx) => this.toggleCommitFilter(cx),
+          { tip: "Filter commits (/)", on: showFilter, size: 12 }).size(22)))
+        .child(K.iconButton(t, "graph-collapse", collapsed ? "chevron-right" : "chevron-down", (_e, cx) => this.toggleGraphCollapsed(cx),
+          { tip: collapsed ? "Expand graph" : "Collapse graph", size: 12 }).size(22)))
+      .when(showFilter, (el) => el.child(
+        h_flex().h(32).flex_none().px(8).gap(6).items_center().border_b(1).border_color(t.border).bg(t.surface)
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .on_key_down((e, cx) => {
+            if (e.key === "escape") {
+              cx.stop_propagation();
+              this.toggleCommitFilter(cx, false);
+              this.handle.focus();
+            }
+          })
+          .child(svg("mods/file-editor/search.svg").size(11).flex_none().text_color(t.dim))
+          .child(Input.new(this.commitFilterInput).flex_1().h(24).px(6).rounded(4).border_1().border_color(this.commitFiltering || this.commitFilter.trim() ? t.accent : t.border).bg(t.background).text_size(K.SIZE.body).text_color(t.foreground))
+          .child(K.iconButton(t, "graph-filter-clear", "mods/file-editor/close.svg", (_e, cx) => this.toggleCommitFilter(cx, false), { tip: "Clear commit filter", size: 10 }).size(20))
+      ));
   }
 
   columns(t, width) {
@@ -1126,23 +1190,34 @@ export class Graph {
   }
 
   list(t, mono) {
-    const colors = laneColors(t), width = this.graphWidth(), count = this.commits.length + (this.hasMore ? 1 : 0);
+    const colors = laneColors(t), width = this.graphWidth();
+    const filterQ = this.commitFilter.trim();
+    const shownCommits = filterQ ? filterCommits(this.commits, filterQ) : this.commits;
+    if (filterQ && shownCommits.length === 0) {
+      return v_flex().flex_1().min_h(0).items_center().justify_center().gap(8).p(16)
+        .child(div().text_size(K.SIZE.body).text_color(t.muted).child(`No loaded commits match "${filterQ}"`))
+        .when(this.hasMore, (el) => el.child(K.button(t, "graph-filter-more", this.loading ? "Loading…" : `Load ${PAGE} more commits`,
+          (_e, cx) => this.loadMore(cx), { small: true })));
+    }
+    const count = shownCommits.length + (this.hasMore ? 1 : 0);
     return div().flex_1().min_h(0).relative()
       .on_mouse_down("left", (e) => { this.press = { x: (e.local_position?.x ?? 0) / this.unit(), count: e.click_count }; })
-      .child(v_virtual_list(this.listId, count, this.listRow(), (i) => this.commits[i]?.hash ?? "more",
+      .child(v_virtual_list(this.listId, count, this.listRow(), (i) => shownCommits[i]?.hash ?? "more",
         (range, cx) => {
-          // Scrolling to the end loads the next page, as Git Graph does; the row also takes a click.
-          if (range.end > this.commits.length && this.hasMore && !this.loading && this.moreAsked !== this.limit) {
+          if (!filterQ && range.end > shownCommits.length && this.hasMore && !this.loading && this.moreAsked !== this.limit) {
             this.moreAsked = this.limit;
             cx.spawn(async (cx) => this.loadMore(cx));
           }
-          return Array.from({ length: range.end - range.start }, (_x, k) => range.start + k).map((i) => i < this.commits.length
-            ? this.row(i, t, colors, mono, width)
-            : div().id("graph-more").relative().h(this.rowH()).flex_none().px(16).flex().items_center().text_color(t.accent).hover((s) => s.bg(t.hover))
+          return Array.from({ length: range.end - range.start }, (_x, k) => range.start + k).map((i) => {
+            if (i < shownCommits.length) {
+              const origIdx = this.index.get(shownCommits[i].hash) ?? i;
+              return this.row(origIdx, t, colors, mono, width);
+            }
+            return div().id("graph-more").relative().h(this.rowH()).flex_none().px(16).flex().items_center().text_color(t.accent).hover((s) => s.bg(t.hover))
               .when(this.cursorAt(i), (e) => e.bg(t.selected).child(this.cursorRing(t)))
-              .child(this.loading ? "Loading more commits…" : `Load ${PAGE} more commits`));
+              .child(this.loading ? "Loading more commits…" : `Load ${PAGE} more commits`);
+          });
         })
-        // Rows of a virtual list can't hold their own handlers: the list reports the row's key.
         .on_item_click((key, cx) => this.clicked(key, cx))
         .on_item_secondary_click((key, e, cx) => this.contextMenu(key, e, cx))
         .track_scroll(this.scroll).size_full())
@@ -1205,7 +1280,11 @@ export class Graph {
           .child(div().w(16).flex_none().text_center().text_size(K.SIZE.meta).font_semibold().text_color(statusColor(t, f.status)).child(f.status))
           .child(div().flex_1().min_w(0).truncate().font_medium().child(row.name))
           .when(f.add > 0, (e) => e.child(div().flex_none().text_size(K.SIZE.micro).text_color(t.ansi2).child(`+${f.add}`)))
-          .when(f.del > 0, (e) => e.child(div().flex_none().text_size(K.SIZE.micro).text_color(t.ansi1).child(`−${f.del}`)));
+          .when(f.del > 0, (e) => e.child(div().flex_none().text_size(K.SIZE.micro).text_color(t.ansi1).child(`−${f.del}`)))
+          .when(f.status !== "D", (e) => e.child(K.iconButton(t, `gf-edit-${i}`, "mods/file-editor/file.svg", (ev) => {
+            ev.stop_propagation();
+            openFileInEditor({ root: this.root, on: this.on, path: f.path });
+          }, { tip: "Open working file in editor", size: 12 }).size(22)));
       }))
       .when(d.more > 0, (e) => e.child(div().pl(24).text_size(K.SIZE.meta).text_color(t.dim).child(`and ${d.more} more`))));
   }
@@ -1216,37 +1295,67 @@ export class Graph {
     return Math.round(Math.max(120, Math.min(320, bottom - 34 - 24 - 48)));
   }
 
-  // The workspace diff, with hunk buttons on each @@ row.
+  // The workspace diff (Unified or Side-by-Side Split), with hunk buttons on each @@ row and Open in Editor.
   filePane(t, mono) {
-    const d = this.diffFile, fd = this.fileDiff, rows = fd?.rows, id = `${this.diffId}-file`;
+    const d = this.diffFile, fd = this.fileDiff, id = `${this.diffId}-file`;
+    const activeRows = this.diffSplit ? fd?.splitRows : fd?.rows;
     const labels = fd?.hunks ? this.hunkButtons() : [];
-    // Drawn at fixed spots (HUNK_BUTTON): the press position says which was hit. Crew's 16px pill size.
     const button = (label) => div().w(HUNK_BUTTON.w).h(16).flex_none().flex().items_center().justify_center().rounded(4).border_1()
       .border_color(label.startsWith("Discard") ? t.blocked + "66" : t.input).bg(label.startsWith("Discard") ? t.blocked + "22" : t.background)
       .text_size(K.SIZE.micro).font_medium().text_color(label.startsWith("Discard") ? t.blocked : t.foreground).child(label);
-    const row = (r) => r.kind === "@" && labels.length
+    const hunkHeader = (r) => labels.length
       ? h_flex().w_full().h(DIFF_ROW).flex_none().pl(HUNK_BUTTON.x).gap(HUNK_BUTTON.gap).items_center().bg(t.raised)
         .children(labels.map(button)).child(div().flex_1().min_w(0).pl(8).truncate().text_color(t.dim).child(r.text))
       : this.diffRow(r, t);
+    const splitHalf = (cell) => !cell
+      ? div().flex_1().min_w(0).h(DIFF_ROW).bg(t.surface)
+      : h_flex().flex_1().min_w(0).h(DIFF_ROW).gap(8).pr(8)
+        .when(cell.kind === "+", (e) => e.bg(t.ansi2 + "18"))
+        .when(cell.kind === "-", (e) => e.bg(t.ansi1 + "18"))
+        .child(div().w(34).flex_none().text_right().text_color(t.dim).child(cell.number === undefined ? "" : String(cell.number)))
+        .child(div().flex_1().min_w(0).truncate().child(cell.text));
+    const renderRow = (r) => {
+      if (r.kind === "@") return hunkHeader(r);
+      if (this.diffSplit && r.kind === "pair") {
+        return h_flex().w_full().h(DIFF_ROW).flex_none().items_center()
+          .child(splitHalf(r.left).border_r(1).border_color(t.border))
+          .child(splitHalf(r.right));
+      }
+      return this.diffRow(r, t);
+    };
     const slash = d.path.lastIndexOf("/");
+    const setMode = (mode, cx) => {
+      const wantSplit = mode === "split";
+      if (wantSplit === this.diffSplit) return;
+      this.diffSplit = wantSplit;
+      try { localStorage.setItem("git.diffMode", wantSplit ? "split" : "unified"); } catch {}
+      cx.notify();
+    };
     return v_flex().flex_1().min_h(0)
-      .child(h_flex().h(36).flex_none().px(12).gap(8).items_center().border_b(1).border_color(t.border)
+      .child(h_flex().h(38).flex_none().px(12).gap(8).items_center().border_b(1).border_color(t.border)
         .child(K.tag(t, d.group === "staged" ? "Staged" : "Changes"))
         .child(div().flex_none().max_w_full().truncate().font_family(mono).font_medium().text_color(t.foreground).child(d.path.slice(slash + 1)))
         .child(div().flex_1().min_w(0).truncate().font_family(mono).text_color(t.dim).child(slash >= 0 ? d.path.slice(0, slash) : ""))
+        .child(div().flex_none().text_size(K.SIZE.micro).text_color(t.dim).child("Double-click line to edit"))
+        .child(h_flex().p(2).gap(2).rounded(6).bg(t.background).border_1().border_color(t.border)
+          .child(K.chip(t, "git-diff-unified", "Unified", { on: !this.diffSplit, tip: "Single-column unified diff", onClick: (_e, cx) => setMode("unified", cx) }))
+          .child(K.chip(t, "git-diff-split", "Split", { on: this.diffSplit, tip: "Side-by-side split diff", onClick: (_e, cx) => setMode("split", cx) })))
         .child(K.button(t, "git-full-file", this.fullFile ? "Diff only" : "Full file", (_e, cx) => {
           this.fullFile = !this.fullFile;
           this.fileDiff = null;
           this.loadFileDiff(cx);
           cx.notify();
-        }, { small: true, tip: this.fullFile ? "Show diff hunks and hunk actions" : "Show the whole file with changes highlighted" })))
+        }, { small: true, tip: this.fullFile ? "Show diff hunks and hunk actions" : "Show the whole file with changes highlighted" }))
+        .child(K.button(t, "git-open-editor", "Open file", () => {
+          openFileInEditor({ root: this.root, on: this.on, path: d.path, line: this.lastClickedDiffLine ?? fd?.firstLine ?? 1 });
+        }, { small: true, tip: "Open this file in File Editor at the active hunk line" })))
       .child(div().flex_1().min_h(0).relative().font_family(mono).text_size(11)
-        .when(!rows, (e) => e.child(div().p(12).text_color(t.dim).child("Loading diff…")))
-        .when(Boolean(rows), (e) => e.child(div().id(`${id}-x`).size_full().overflow_x_scrollbar()
-            .child(div().w_full().min_w(fd.width).h_full()
-              .on_mouse_down("left", (ev) => { this.diffPress = { x: (ev.local_position?.x ?? 0) / this.unit() }; })
-              .child(v_virtual_list(id, rows.length, DIFF_ROW, (i) => String(i), (range) => rows.slice(range.start, range.end).map(row))
-                .on_item_click((key, cx) => this.hunkClicked(key, cx)).size_full())))
+        .when(!activeRows, (e) => e.child(div().p(12).text_color(t.dim).child("Loading diff…")))
+        .when(Boolean(activeRows), (e) => e.child(div().id(`${id}-x`).size_full().when(!this.diffSplit, (x) => x.overflow_x_scrollbar())
+            .child(div().w_full().when(!this.diffSplit, (x) => x.min_w(fd.width)).h_full()
+              .on_mouse_down("left", (ev) => { this.diffPress = { x: (ev.local_position?.x ?? 0) / this.unit(), count: ev.click_count }; })
+              .child(v_virtual_list(id, activeRows.length, DIFF_ROW, (i) => `${this.diffSplit ? "s" : "u"}-${i}`, (range) => activeRows.slice(range.start, range.end).map(renderRow))
+                .on_item_click((key, cx) => this.hunkClicked(key.replace(/^[su]-/, ""), cx)).size_full())))
           .child(Scrollbar.vertical(id).viewport_from_layout().absolute().inset_0())));
   }
 
@@ -1335,6 +1444,13 @@ export class Graph {
     if (wantRepo?.at !== this.seenOpenRepo) {
       const first = this.seenOpenRepo === undefined; this.seenOpenRepo = wantRepo?.at;
       if (!first && wantRepo?.path && this.opened !== wantRepo.path) this.open(wantRepo.path, cx);
+    }
+    const wantDiff = shared("git-controls.openDiff");
+    if (wantDiff?.at !== this.seenOpenDiff) {
+      const first = this.seenOpenDiff === undefined; this.seenOpenDiff = wantDiff?.at;
+      if (!first && wantDiff?.path && wantDiff?.root === this.root) {
+        this.openFile({ path: wantDiff.path }, wantDiff.group || "changes");
+      }
     }
     const t = theme(), mono = settings().font_family ?? "JetBrains Mono", repo = this.state === "ready" || this.state === "empty";
     const kb = this.keyboard();

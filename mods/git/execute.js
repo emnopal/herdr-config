@@ -11,6 +11,7 @@ export async function executeAction(action, values, ctx, exec) {
   const git = (args) => exec("git", args, { cwd: ctx.root, on: ctx.on });
   // Never pull or push a detached HEAD, nor guess a branch for it.
   if (NEEDS_BRANCH.has(action.type) && !ctx.current) return { ok: false, message: "Not on a branch. Check out a branch first." };
+  if (action.type === "commit" && values?.amend && !ctx.head) return { ok: false, message: "No commit to amend yet." };
   const commands = commandsFor(action, values, ctx);
   // A dialog/menu describes this snapshot, not whatever HEAD happens to be
   // when the user confirms it. Fetch does not operate on the current branch.
@@ -66,7 +67,9 @@ export async function executeAction(action, values, ctx, exec) {
     // Never prompt for credentials: nobody can answer in a background exec.
     const result = NETWORK.has(args[0])
       ? await exec("env", ["GCM_INTERACTIVE=0", "GIT_TERMINAL_PROMPT=0", "GIT_ASKPASS=", "git", ...args], { cwd: ctx.root, on: ctx.on })
-      : await git(args);
+      : action.type === "continueOperation"
+        ? await exec("env", ["GIT_EDITOR=true", "GIT_SEQUENCE_EDITOR=true", "git", ...args], { cwd: ctx.root, on: ctx.on })
+        : await git(args);
     if (result.code !== 0) {
       if (args[0] !== "pull") return { ok: false, message: gitError(result) };
       const isDir = async (p) => (await exec("test", ["-d", p], { cwd: ctx.root, on: ctx.on }).catch(() => ({ code: 1 }))).code === 0;

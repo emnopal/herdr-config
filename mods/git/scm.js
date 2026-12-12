@@ -70,12 +70,30 @@ export function parseStashes(stdout) {
 
 // Smart commit: staged files commit as-is; with nothing staged the existing
 // `commit` action stages everything first (and keeps its unmerged-files guard).
-// smart: "all" was inferred from this read, so executeAction refuses it if
-// something has been staged since.
-export function commitValues(groups, message) {
+// With `amend: true` and an existing HEAD commit, rewording with no file changes is also valid.
+export function commitValues(groups, message, { amend = false, hasHead = false } = {}) {
   const text = message.trim();
   if (!text) return null;
+  if (amend) {
+    if (!hasHead) return null;
+    if (groups.staged.length) return { message: text, all: false, amend: true };
+    if (groups.changes.length || groups.conflicts.length) return { message: text, all: true, smart: true, amend: true };
+    return { message: text, all: false, amend: true };
+  }
   if (groups.staged.length) return { message: text, all: false };
   if (groups.changes.length || groups.conflicts.length) return { message: text, all: true, smart: true };
   return null;
+}
+
+const FILTER_WORDS = { m: "modified", a: "added", d: "deleted", u: "untracked", r: "renamed", "!": "conflicted" };
+
+export function filterChangedFiles(files, query) {
+  const raw = String(query ?? "").trim().toLowerCase();
+  if (!raw) return files;
+  const tokens = raw.split(/\s+/).filter(Boolean);
+  return files.filter((f) => {
+    const status = String(f.status ?? "").toLowerCase();
+    const hay = `${f.path} ${status} ${FILTER_WORDS[status] ?? ""}`.toLowerCase();
+    return tokens.every((tok) => hay.includes(tok));
+  });
 }

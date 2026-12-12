@@ -12,7 +12,7 @@ function element() {
       if (key === "when") { if (args[0]) args[1](proxy); }
       else if (key === "child") node.items.push(args[0]);
       else if (key === "children") node.items.push(...args[0]);
-      else if (key.startsWith("on_")) node.handlers[key] = args.at(-1);
+      else if (key.startsWith("on_")) { if (args.length > 1 && typeof args[0] === "string") node.handlers[`${key}:${args[0]}`] = args.at(-1); node.handlers[key] ??= args.at(-1); }
       else if (key === "id") node.key = args[0];
       else node.style[key] = args[0];
       return proxy;
@@ -28,13 +28,18 @@ let hideExcalidraw = false;
 let gitGraph = false;
 let betterPanels = false;
 let gitControlsOnly = false;
+let editorMode = false;
+let spaceList = [];
+let paneList = [];
+const overlays = [];
 const env = {
-  props: () => ({ hideExcalidraw, gitGraph, betterPanels, gitControlsOnly }),
+  props: () => ({ hideExcalidraw, gitGraph, betterPanels, gitControlsOnly, editorMode }),
   View: class {}, div: element, v_flex: element, h_flex: element, svg: element, image: element,
   theme: () => new Proxy({}, { get: () => "#000" }), settings: () => ({ zoom: 1 }), window: () => ({ platform: "macos" }),
-  layout: () => ({ id: "root", children: [sidebar, { id: "panel", hidden: true, children: [{ id: "panel-body", children: [{ id: "files" }, { id: "changes" }, { id: "graph" }, { id: "pull-requests" }, { id: "linear-issues" }, { id: "git-controls" }] }] }] }), shared: (k) => state[k],
-  run: (name, args) => calls.push([name, JSON.parse(JSON.stringify(args))]), spaces: () => [], panes: () => [], focused: () => null,
-  openOverlay() {}, exec() {}, nextCommand: () => new Promise(() => {}),
+  layout: () => ({ id: "root", children: [sidebar, { id: "panel", hidden: true, children: [{ id: "panel-body", children: [{ id: "files" }, { id: "project-search" }, { id: "changes" }, { id: "graph" }, { id: "pull-requests" }, { id: "linear-issues" }, { id: "git-controls" }] }] }] }), shared: (k) => state[k],
+  setShared: (k, v) => { state[k] = v; },
+  run: (name, args) => calls.push([name, JSON.parse(JSON.stringify(args ?? {}))]), spaces: () => spaceList, panes: () => paneList, focused: () => null,
+  openOverlay(spec) { overlays.push(spec); }, exec() {}, nextCommand: () => new Promise(() => {}),
   localStorage: { getItem: () => null, setItem() {} },
 };
 const source = fs.readFileSync(path.join(__dirname, "main.js"), "utf8")
@@ -112,4 +117,31 @@ assert.ok(find(tabs.render(), "panel-changes"));
 state["workspace.panels"] = ["graph"];
 assert.ok(find(tabs.render(), "panel-files"));
 assert.ok(find(tabs.render(), "panel-changes"));
+
+// Editor mode: Search button, preview promotion, and clean-tab close (no redundant Terminal button).
+env.props = () => ({ hideExcalidraw, gitGraph, betterPanels, gitControlsOnly, editorMode });
+editorMode = true;
+spaceList = [{ id: "sp1", active: true, folder: "/repo", tabs: [{ id: "t1", name: "main.ts", active: true }, { id: "t2", name: "Terminal", active: false }] }];
+paneList = [{ pane: "p1", tab: "t1", mod: "file-editor" }, { pane: "p2", tab: "t2", terminal: "term2" }];
+state["file-editor.openTabs"] = { "/repo/main.ts": { root: "/repo", file: "main.ts", tabId: "t1", tabName: "main.ts", preview: true } };
+assert.ok(find(tabs.render(), "panel-project-search"));
+assert.equal(find(tabs.render(), "drawer-terminal"), null);
+calls.length = 0;
+find(tabs.render(), "tab-t1").handlers.on_mouse_down({ click_count: 2 }, { stop_propagation() {} });
+assert.equal(state["file-editor.openTabs"]["/repo/main.ts"].preview, false, "double-click promotes preview tab");
+assert.equal(calls.length, 0, "preview double-click does not open rename prompt");
+
+// Clean editor tab closes immediately without confirmation dialog; dirty editor tab asks first.
+calls.length = 0;
+overlays.length = 0;
+find(tabs.render(), "close-t1").handlers.on_click({}, { stop_propagation() {} });
+assert.deepEqual(calls, [["tab.close", { id: "t1" }]]);
+assert.equal(overlays.length, 0);
+
+state["file-editor.dirtyFiles"] = ["/repo/main.ts"];
+calls.length = 0;
+find(tabs.render(), "close-t1").handlers.on_click({}, { stop_propagation() {} });
+assert.equal(calls.length, 0);
+assert.equal(overlays.length, 1);
+delete state["file-editor.dirtyFiles"];
 console.log("my-tabs and sidebar navigation: ok");

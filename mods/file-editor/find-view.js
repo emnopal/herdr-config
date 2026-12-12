@@ -763,8 +763,9 @@ function renderSearchRow(view, row, t, light, collapsedFiles) {
  * @param {Record<string, string>} t
  * @returns {import("gpui-kit").Element}
  */
-export function renderSearchSection(view, t) {
-  const open = view.sections?.search === true;
+export function renderSearchSection(view, t, options = {}) {
+  const standalone = options?.standalone === true;
+  const open = standalone || view.sections?.search === true;
   const search = view.search;
   const light = isLightColor(t.background);
   const summary = formatSearchSummary({
@@ -1020,6 +1021,15 @@ export function renderSearchSection(view, t) {
       )
     );
 
+  if (standalone) {
+    return v_flex()
+      .id("files-search-section")
+      .flex_1()
+      .min_h(0)
+      .pt(8)
+      .child(body);
+  }
+
   return v_flex()
     .id("files-search-section")
     .flex_none()
@@ -1027,7 +1037,7 @@ export function renderSearchSection(view, t) {
     .child(
       renderSidebarSectionHeader({
         id: "files-section-search",
-        label: "SEARCH",
+        label: "Search",
         open,
         t,
         onToggle: (cx) => view.toggleSection("search", cx),
