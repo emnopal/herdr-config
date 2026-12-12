@@ -58,6 +58,21 @@
               }
             },
             {
+              "id": "sidebar-api",
+              "type": "block",
+              "size": {
+                "px": 34
+              },
+              "content": {
+                "mod": "sidebar-nav",
+                "props": {
+                  "links": [
+                    "api-client"
+                  ]
+                }
+              }
+            },
+            {
               "id": "sidebar-lists",
               "type": "column",
               "children": [
