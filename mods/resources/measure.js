@@ -1,8 +1,8 @@
 // CPU and memory of every local Herdr terminal's process tree, by space, plus Herdr itself.
-import { exec, hc } from "herdr";
+import { exec, hc, appHome } from "herdr";
 
 const local = (address) => !address.includes("/");
-const base = (comm) => comm.split("/").pop() || comm;
+const base = (comm) => comm.split(/[\\/]/).pop() || comm;
 
 // `ps -axo pid=,ppid=,pcpu=,rss=,comm=`: comm is last and may hold spaces.
 function parsePs(out) {
@@ -45,6 +45,7 @@ const add = (a, b) => {
 export class Meter {
   constructor(cache = {}) {
     this.info = new Map(Object.entries(cache)); // address -> { pid, space, parent, name }
+    this.previous = null;
   }
 
   cache() {
@@ -70,7 +71,25 @@ export class Meter {
   // terms: terminals() (address, state, program); spaceList: spaces().
   async measure(terms, spaceList, cores) {
     const live = terms.filter((t) => local(t.address) && (t.state ?? "live") === "live");
-    const ps = parsePs((await exec("ps", ["-axo", "pid=,ppid=,pcpu=,rss=,comm="])).stdout);
+    const result = await exec("node", [`${appHome()}/mods/resources/collect.cjs`], { timeout: 20000 });
+    if (result.code !== 0) throw new Error(result.stderr || "Resource collector failed");
+    const sample = JSON.parse(result.stdout);
+    this.ram = sample.ram;
+    this.cores = sample.cores;
+    cores = sample.cores;
+    let ps;
+    if (sample.processes) {
+      ps = { procs: new Map(), kids: new Map() };
+      const elapsed = this.previous ? (sample.at - this.previous.at) / 1000 : 0;
+      for (const p of sample.processes) {
+        const before = this.previous?.procs.get(p.pid);
+        p.cpu = elapsed > 0 && before?.born === p.born ? Math.max(0, (p.seconds - before.seconds) / elapsed * 100) : 0;
+        ps.procs.set(p.pid, p);
+        if (!ps.kids.has(p.ppid)) ps.kids.set(p.ppid, []);
+        ps.kids.get(p.ppid).push(p.pid);
+      }
+      this.previous = { at: sample.at, procs: ps.procs };
+    } else ps = parsePs(sample.ps);
     const addrs = new Set(live.map((t) => t.address));
     for (const a of this.info.keys()) if (!addrs.has(a)) this.info.delete(a);
     // New terminal, or its shell is gone (a lost terminal gets a new one at the same address).
@@ -100,7 +119,7 @@ export class Meter {
     // Herdr's window and herdr-core, minus the terminals already counted.
     const app = { cpu: 0, rss: 0, top: null };
     for (const p of ps.procs.values()) {
-      if (/\/Herdr\.app\/Contents\/MacOS\/|herdr-core|herdr-app$/.test(p.comm)) add(app, sumTree(p.pid, ps, claimed));
+      if (/\/Herdr\.app\/Contents\/MacOS\/|herdr-core(?:\.exe)?$|herdr-app(?:\.exe)?$/i.test(p.comm)) add(app, sumTree(p.pid, ps, claimed));
     }
 
     const pct = (cpu) => cpu / Math.max(1, cores);

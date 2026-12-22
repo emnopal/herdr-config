@@ -6,7 +6,7 @@
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, TextareaState, Textarea } from "gpui-base";
-import { exec, hc, home, theme, terminals, spaces, run, notify, pickFolder, watchFolder, knownAgents } from "herdr";
+import { exec, hc, home, theme, terminals, spaces, run, notify, pickFolder, watchFolder, knownAgents, window, checking } from "herdr";
 
 const PRESETS = [
   ["Hourly", "0 * * * *"],
@@ -52,6 +52,7 @@ export default class Automations extends View {
     this.error = null; this.note = null;
     this.known = null; // run ids already seen by this copy, to toast only new failures
     this.handle = cx.focus_handle();
+    if (checking()) return;
     cx.spawn(async (cx) => {
       this.bin = await this.locate();
       await this.refresh(cx);
@@ -62,8 +63,11 @@ export default class Automations extends View {
 
   // The CLI on PATH, else where install.sh and the dev symlink put it.
   async locate() {
-    try { if ((await exec("herdr-automations", ["version"])).code === 0) return "herdr-automations"; } catch {}
-    return `${home()}/.local/bin/herdr-automations`;
+    const name = window().platform === "windows" ? "herdr-automations.exe" : "herdr-automations";
+    for (const candidate of [name, `${home()}/.local/bin/${name}`, `${home()}/go/bin/${name}`]) {
+      try { if ((await exec(candidate, ["version"])).code === 0) return candidate; } catch {}
+    }
+    return null;
   }
 
   async cli(args) {
@@ -73,7 +77,11 @@ export default class Automations extends View {
   }
 
   async refresh(cx) {
-    if (!this.bin) return;
+    if (!this.bin) {
+      this.error = "Install herdr-automations on PATH or in ~/.local/bin, then reopen this panel.";
+      cx.notify();
+      return;
+    }
     try {
       this.list = JSON.parse(await this.cli(["ls", "--json"]));
       this.runs = JSON.parse(await this.cli(["history", "--json"]));
@@ -85,7 +93,7 @@ export default class Automations extends View {
 
   // Config and state folders: a change there is a change to show.
   watch(cx) {
-    const dirs = [this.list?.config?.replace(/\/[^/]+$/, ""), this.list?.state].filter(Boolean);
+    const dirs = [this.list?.config?.replace(/[\\/][^\\/]+$/, ""), this.list?.state].filter(Boolean);
     for (const dir of dirs) cx.spawn(async (cx) => {
       for (;;) { try { await watchFolder(dir); } catch { return; } await this.refresh(cx); }
     });
@@ -167,8 +175,7 @@ export default class Automations extends View {
 
   async put(dryRun) {
     const f = this.form, args = ["put", ...(f.original ? ["--original", f.original] : []), ...(dryRun ? ["--dry-run"] : [])];
-    // exec has no stdin: hand the JSON over through the shell.
-    const r = await exec("sh", ["-c", 'bin=$1 json=$2; shift 2; printf %s "$json" | "$bin" "$@"', "sh", this.bin, JSON.stringify(this.entry()), ...args]);
+    const r = await exec(this.bin, [...args, "--entry", JSON.stringify(this.entry())]);
     if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim());
     return JSON.parse(r.stdout);
   }

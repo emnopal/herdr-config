@@ -41,7 +41,7 @@ export function openUrl(url) {
     exec("explorer.exe", [/^[a-z][a-z\d+.-]+:/i.test(url) ? url : url.replace(/\//g, "\\")]).catch(() => null);
     return;
   }
-  exec("sh", ["-c", 'xdg-open "$1" >/dev/null 2>&1 &', "sh", url]).catch(() => exec("open", [url]).catch(() => null));
+  exec(window()?.platform === "macos" ? "open" : "xdg-open", [url]).catch(() => null);
 }
 
 // #123 and owner/repo#123 outside code become links, as on GitHub.

@@ -101,3 +101,36 @@ Quota requests read no credentials, send no model prompts, and leave authenticat
 Focused-session details use PID mapping for Claude on Windows. Codex and Antigravity session details are omitted on Windows because reliable open-file inspection is unavailable; quota readings still work. On Linux/macOS the existing session helper needs `sh`, `awk`, `pgrep`, and `lsof`. Other bundled plugins can still have platform-specific requirements, including the helper binaries noted above.
 
 Verify collectors with `node --test tests/usage*.test.cjs` and `herdr-app check mods/usage-limits`.
+
+## Platform support
+
+Windows is tested locally. macOS was tested before these portability changes;
+its `open`, `pbcopy`, and Unix process-sampling paths are retained. Linux is
+prepared for testing but is not yet verified on a Linux host.
+
+All platforms require Herdr and Node.js 18+ on the PATH visible to Herdr.
+Install Git and ripgrep for project operations, and authenticate `gh` for GitHub
+panels. On Windows, install Git with its Unix helpers (`sh`, `test`, `env`, `find`).
+Git Controls discovers helpers from PATH and beside Git, including MSYS2, and
+normalizes MSYS drive paths before native execution. Some other bundled
+third-party mods still assume Git for Windows is in Program Files.
+
+Resources uses Node's system information on every platform, Windows CIM process
+samples on Windows, and `ps` on macOS/Linux. CPU is normalized across logical
+cores; the first Windows sample establishes a baseline. Local Sleep is hidden on
+Windows because the bundled hibernation implementation requires Unix signals.
+Linux clipboard copying requires `wl-copy` or `xclip`; opening links requires
+`xdg-open`. macOS uses the system clipboard and URL opener.
+
+Automations requires a recent herdr-automations CLI supporting `put --entry` and
+Windows services. Both the panel and sidebar search PATH, `~/.local/bin`, then
+`~/go/bin`, including `.exe` on Windows. Install a native build on each machine;
+never copy the macOS binary to Windows/Linux. See tools/automations/README.md.
+The scheduler and its tasks are machine-local, not included in this repository.
+
+Optional bundled integrations (Insights runtime, helper binaries, OpenCode
+installation, live ports and hibernation) retain platform-specific requirements;
+this is not yet a claim that every third-party feature works on all three systems.
+Before using Linux, check each installed mod with `herdr-app check`, then test
+file editing, project creation, Git actions, resource readings, clipboard, links,
+and Automations preview. Test scheduler execution only with a task you intend to run.

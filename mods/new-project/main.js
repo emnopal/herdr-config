@@ -3,7 +3,7 @@
 // asked for once and remembered (shared "projects.location").
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { theme, props, closeOverlay, pickFolder, run, exec, home, shared, setShared } from "herdr";
+import { theme, props, closeOverlay, pickFolder, run, exec, home, shared, setShared, window } from "herdr";
 
 const LOCATION = "projects.location";
 const tilde = (p) => (p && p.startsWith(home()) ? `~${p.slice(home().length)}` : p ?? "");
@@ -110,7 +110,9 @@ export default class NewProject extends View {
       try {
         const dir = await this.parent(), dest = `${dir}/${name}`;
         if (!(await this.free(dest))) throw new Error(`${tilde(dest)} already exists. Use Browse folder to open it.`);
-        const r = await exec("sh", ["-c", 'mkdir "$1" && git -C "$1" init -q', "sh", dest]);
+        const r = window()?.platform === "windows"
+          ? await exec("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", "$ErrorActionPreference='Stop'; New-Item -ItemType Directory -Path '" + dest.replace(/'/g, "''") + "' | Out-Null; git -C '" + dest.replace(/'/g, "''") + "' init -q"])
+          : await exec("sh", ["-c", 'mkdir "$1" && git -C "$1" init -q', "sh", dest]);
         if (r.code !== 0) throw new Error((r.stderr || "Couldn't create it").trim());
         this.close();
         run("space.new", { folder: dest });

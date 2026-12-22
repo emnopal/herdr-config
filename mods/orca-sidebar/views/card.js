@@ -3,7 +3,7 @@
 // { view: "card", space, folder, machine, prs, issue }.
 import { div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { props, theme, shared, setShared, closeOverlay, openOverlay, exec, settings, notify, spaces } from "herdr";
+import { props, theme, shared, setShared, closeOverlay, openOverlay, exec, settings, notify, spaces, window } from "herdr";
 import { prAppearance } from "../git/pr-status.js";
 import { TEXT, SIZE, RADIUS, Icon } from "./ui.js";
 import { noteOf, openNote } from "./notes.js";
@@ -39,7 +39,11 @@ export class Card {
   }
 
   copy(text) {
-    exec("sh", ["-c", 'printf %s "$1" | pbcopy', "copy", text]).catch(() => null);
+    const platform = window()?.platform;
+    const copy = platform === "windows"
+      ? exec("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", "Set-Clipboard -Value '" + text.replace(/'/g, "''") + "'"])
+      : exec("sh", ["-c", platform === "macos" ? 'printf %s "$1" | pbcopy' : 'if command -v wl-copy >/dev/null 2>&1; then printf %s "$1" | wl-copy; else printf %s "$1" | xclip -selection clipboard; fi', "copy", text]);
+    copy.then(r => { if (r.code !== 0) notify({ title: "Copy failed", body: r.stderr || "Clipboard tool unavailable", level: "error" }); }).catch(e => notify({ title: "Copy failed", body: String(e), level: "error" }));
     notify({ title: "Link copied", body: text, timeout: 2000 });
   }
 

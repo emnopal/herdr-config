@@ -2,7 +2,7 @@
 // and, with props.view "popup", the per-space breakdown it opens.
 import { View, div, svg } from "gpui-kit";
 import { Button, h_flex, v_flex } from "gpui-base";
-import { spaces, terminals, theme, run, props, exec, shared, setShared, settings, window, openOverlay, closeOverlay } from "herdr";
+import { spaces, terminals, theme, run, props, checking, shared, setShared, settings, window, openOverlay, closeOverlay } from "herdr";
 import { Meter } from "./measure.js";
 
 const TICK_MS = 5000;
@@ -47,15 +47,8 @@ export default class Resources extends View {
     this.meter = new Meter(p.cache);
     this.expanded = new Set();
     this.ticks = 0;
-    cx.spawn(async (cx) => {
-      if (!this.ram) {
-        const r = await exec("sysctl", ["-n", "hw.memsize", "hw.ncpu"]).catch(() => null);
-        const [mem, ncpu] = (r?.stdout ?? "").trim().split(/\s+/).map(Number);
-        this.ram = (mem || 0) / 1024;
-        this.cores = ncpu || 1;
-      }
-      this.refresh(cx);
-    });
+    if (checking()) return;
+    this.refresh(cx);
     cx.timer.every(TICK_MS, (cx) => {
       this.ticks++;
       if (window().active || this.ticks % IDLE_TICKS === 0) this.refresh(cx);
@@ -68,6 +61,8 @@ export default class Resources extends View {
     cx.spawn(async (cx) => {
       try {
         const next = await this.meter.measure(terminals(), spaces(), this.cores);
+        this.ram = this.meter.ram;
+        this.cores = this.meter.cores;
         const changed = this.popup || this.label(next) !== this.label(this.snap);
         this.snap = next;
         if (changed) cx.notify(); // the bar redraws only when its text changes
@@ -172,6 +167,7 @@ export default class Resources extends View {
   }
 
   sleepButton(r, t) {
+    if (window().platform === "windows") return div().w(56).flex_none();
     const action = r.asleep ? "wake" : "sleep";
     return div().id(`${action}-${r.id}`).w(56).h(24).flex_none().flex().items_center().justify_center().rounded(5)
       .border_1().border_color(t.border).text_size(12).text_color(t.muted).cursor_pointer()

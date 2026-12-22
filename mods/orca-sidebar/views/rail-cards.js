@@ -3,7 +3,7 @@
 // dividers, and high-contrast status pills of mods/usage-limits.
 import { div, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { theme, run, exec, hc, home, readTextFile, spaces, terminals, checking } from "herdr";
+import { theme, run, exec, hc, home, readTextFile, spaces, terminals, checking, window } from "herdr";
 import { readAgents, tally, subTree, allSpaceIds } from "./space-agents.js";
 import { RANK, kidStatus, duration, icon } from "./agents.js";
 
@@ -134,14 +134,13 @@ export class RailCards {
 
   async locateAutomationsBin() {
     if (this.auto.bin) return this.auto.bin;
-    try {
-      if ((await exec("herdr-automations", ["version"])).code === 0) {
-        this.auto.bin = "herdr-automations";
-        return this.auto.bin;
-      }
-    } catch {}
-    this.auto.bin = `${home()}/.local/bin/herdr-automations`;
-    return this.auto.bin;
+    const name = window().platform === "windows" ? "herdr-automations.exe" : "herdr-automations";
+    for (const candidate of [name, `${home()}/.local/bin/${name}`, `${home()}/go/bin/${name}`]) {
+      try {
+        if ((await exec(candidate, ["version"])).code === 0) return this.auto.bin = candidate;
+      } catch {}
+    }
+    throw new Error("Install herdr-automations on PATH or in ~/.local/bin.");
   }
 
   refreshAutomations(cx, force = false) {

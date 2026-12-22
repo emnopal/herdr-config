@@ -14,19 +14,32 @@ import { div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { focused, run, shared, setShared, exec as rawExec, window } from "herdr";
 
-const WIN_GIT_USR_BIN = "C:\\Program Files\\Git\\usr\\bin\\";
+const windowsTools = new Map();
+async function windowsTool(name) {
+  if (windowsTools.has(name)) return windowsTools.get(name);
+  const script = `$ErrorActionPreference='Stop'; $tool=Get-Command '${name}.exe' -ErrorAction SilentlyContinue; if ($tool) { $tool.Source; exit }; $git=Get-Command git.exe; $dir=Split-Path $git.Source; foreach ($candidate in @((Join-Path $dir '${name}.exe'),(Join-Path $dir '../usr/bin/${name}.exe'),(Join-Path $dir '../../usr/bin/${name}.exe'))) { if (Test-Path -LiteralPath $candidate) { (Resolve-Path -LiteralPath $candidate).Path; exit } }; throw 'Missing Git helper: ${name}'`;
+  const result = await rawExec("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script]);
+  if (result.code !== 0 || !result.stdout.trim()) throw new Error(result.stderr || `Missing Git helper: ${name}`);
+  const path = result.stdout.trim();
+  windowsTools.set(name, path);
+  return path;
+}
 const UNIX_TOOLS = new Set(["test", "sh", "env", "find"]);
 
 const FIND_SH_WRAPPER = 'set -f; s=$(printf ".\\052"); for a in "$@"; do if [ "$a" = "__DOTSTAR__" ]; then set -- "$@" "$s"; else set -- "$@" "$a"; fi; shift; done; exec /usr/bin/find "$@"';
 
 export async function exec(program, args, opts) {
   const isWinLocal = !opts?.on && window()?.platform === "windows";
+  if (isWinLocal && opts?.cwd) {
+    const cwd = opts.cwd.replace(/^\/cygdrive\/([a-z])(?=\/|$)/i, "$1:").replace(/^\/([a-z])(?=\/|$)/i, "$1:");
+    opts = { ...opts, cwd };
+  }
   let bin = program, runArgs = args;
   if (isWinLocal && program === "find") {
-    bin = `${WIN_GIT_USR_BIN}sh.exe`;
+    bin = await windowsTool("sh");
     runArgs = ["-c", FIND_SH_WRAPPER, "_", ...args.map((a) => (a === ".*" ? "__DOTSTAR__" : a))];
   } else if (isWinLocal && UNIX_TOOLS.has(program)) {
-    bin = `${WIN_GIT_USR_BIN}${program}.exe`;
+    bin = await windowsTool(program);
   }
   const res = await rawExec(bin, runArgs, opts);
   if (isWinLocal && res) {
