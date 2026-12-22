@@ -1,15 +1,11 @@
-// What the person chose to see on the bar; the hover panel always shows everything.
+// What the person chose to see on the bar; the quota panel shows every window.
 // Limits are opt-out lists, so anything new shows by itself. Session numbers are opt-in.
-// Prefs: { hidden: [providerId], hiddenWindows: ["<providerId>:<windowId>"], showResetTime: bool,
-//          showBars: bool, sessionOnBar: ["context"|"calls"|"compactions"] }
-// showResetTime: every window shows its time to reset, not only amber and red ones.
-// showBars: each limit has its bar when there's room; off, the bar shows numbers only.
+// Prefs: { hidden: [providerId], hiddenWindows: ["<providerId>:<windowId>"],
+//          showRemaining: bool, sessionOnBar: ["context"|"calls"|"compactions"] }
 
 const normalize = (p) => ({
   hidden: [...(p?.hidden ?? [])],
   hiddenWindows: [...(p?.hiddenWindows ?? [])],
-  showResetTime: p?.showResetTime === true,
-  showBars: p?.showBars !== false,
   showRemaining: p?.showRemaining === true,
   sessionOnBar: [...(p?.sessionOnBar ?? [])],
 });
@@ -32,14 +28,6 @@ export function toggleProvider(prefs, providerId) {
 
 export function toggleWindow(prefs, providerId, windowId) {
   return { ...normalize(prefs), hiddenWindows: flip(prefs.hiddenWindows, `${providerId}:${windowId}`) };
-}
-
-export function toggleShowResetTime(prefs) {
-  return { ...normalize(prefs), showResetTime: !prefs.showResetTime };
-}
-
-export function toggleShowBars(prefs) {
-  return { ...normalize(prefs), showBars: !prefs.showBars };
 }
 
 export function toggleShowRemaining(prefs) {

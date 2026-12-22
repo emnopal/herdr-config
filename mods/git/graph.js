@@ -1024,12 +1024,25 @@ export class Graph {
       .child(div().flex_1().min_w(0))
       // Fetch moved into the sync button's menu.
       .when(ready && Boolean(this.ctx), (e) => e.child(this.changes.syncButton(t)))
+      .when(ready && Boolean(this.ctx), (e) => e.child(K.iconButton(t, "git-detailed-graph", "mods/git-graph/icons/expand.svg",
+        () => this.openDetailedGraph(), { tip: "Detailed Git Graph", size: 13 })))
       .when(ready && Boolean(this.ctx), (e) => e.child(K.iconButton(t, "git-view-mode-header", this.changes.treeView ? "files" : "folder",
         (_e, cx) => this.changes.toggleViewMode(cx), { tip: this.changes.treeView ? "View as list" : "View as tree", size: 13 })))
       .when(Boolean(run), (e) => e.child(K.liveStatus(t, `${run.done}/${run.total}`, t.working)))
       .when(this.state === "workspace" && !run, (e) => e.child(K.iconButton(t, "graph-fetch-all", icon("fetch"), (_e, cx) => this.fetchEvery(cx), { tip: "Fetch all repositories" })))
       .when(this.state !== "nofolder", (e) => e.child(K.iconButton(t, "graph-refresh", icon("refresh"), (_e, cx) => this.refresh(cx), { tip: "Refresh" })))
       .when(settingsShown, (e) => e.child(K.iconButton(t, "graph-settings", icon("settings"), () => this.openSettings(), { tip: "Manygit settings" })));
+  }
+
+  openDetailedGraph() {
+    const space = spaces().find((s) => s.active);
+    const existing = space?.tabs?.find((t) => t.name === "Detailed Git Graph");
+    if (existing) return run("tab.select", { id: existing.id });
+    run("tab.new", {
+      name: "Detailed Git Graph",
+      mod: "git-graph",
+      props: { folder: this.root || focused()?.cwd || space?.folder, on: this.on ?? space?.machine },
+    });
   }
 
   openSettings() {

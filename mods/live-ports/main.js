@@ -55,11 +55,12 @@ export default class LivePorts extends View {
 
   renderButton(cx) {
     const t = theme();
+    const compact = props()?.compact === true;
     const d = data();
     const count = Object.values(d.bySpace).reduce((n, l) => n + l.length, 0);
     this.viewport = globalThis.window?.viewport_size?.();
-    return h_flex().size_full().justify_end().px(8).items_center().bg(t.chrome).border_t(1).border_color(t.border)
-      .child(h_flex().id("ports-button").h(20).px(7).gap(5).items_center().rounded(5)
+    return h_flex().size_full().justify_end().px(compact ? 2 : 8).items_center().bg(t.chrome).border_t(1).border_color(t.border)
+      .child(h_flex().id("ports-button").h(20).px(compact ? 4 : 7).gap(compact ? 4 : 5).items_center().rounded(5)
         .text_size(11.8).text_color(count ? t.foreground : t.muted)
         .cursor_pointer().hover((s) => s.bg(t.hover))
         .tooltip(`${count} workspace · ${d.external.length} external ports`)

@@ -168,6 +168,7 @@ export class Spaces {
     for (const s of sp) if (!this.shown.has(s.id)) this.born[s.id] ??= now;
     const ps = panes();
     this.publishParents(sp, ps);
+    this.publishBadges(sp, ps);
     this.publishOrder();
     const places = sp.map((s) => {
       const tabs = new Set((s.tabs ?? []).map((tab) => tab.id));
@@ -195,6 +196,13 @@ export class Spaces {
     for (const space of spaceList) places[space.id] = checkoutKey(space, paneList);
     const used = new Set(Object.values(places).filter((key) => JSON.parse(key)[1]));
     const due = new Set([...used].filter((key) => !(key in this.git)));
+
+    const gitChanged = shared("git-graph.changed");
+    if (gitChanged !== this.seenGitChanged) {
+      this.seenGitChanged = gitChanged;
+      const active = spaceList.find((s) => s.active);
+      if (active && used.has(places[active.id])) due.add(places[active.id]);
+    }
 
     this.addChangedBranches(due, now, spaceList, paneList, places);
     this.addRevisited(due, places, used);
@@ -387,6 +395,22 @@ export class Spaces {
     if (text === this.parentsText) return;
     this.parentsText = text;
     setShared("orca-sidebar.space-parents", parents);
+  }
+
+  publishBadges(sp, ps) {
+    const badges = {};
+    for (const w of sp) {
+      const g = this.git[checkoutKey(w, ps)];
+      const status = this.checkoutStatus(w, ps);
+      const changes = g?.changes ?? 0;
+      const prs = status?.prs?.length ?? 0;
+      const issues = status?.issue ? 1 : 0;
+      if (changes || prs || issues) badges[w.id] = { changes, prs, issues };
+    }
+    const text = JSON.stringify(badges);
+    if (text === this.badgesText) return;
+    this.badgesText = text;
+    setShared("orca-sidebar.space-badges", badges);
   }
 
   // Space ids top to bottom as drawn: machines, your groups, repos with their
@@ -962,8 +986,7 @@ export class Spaces {
 
   // The branch and PR must describe the same checkout: the space's first
   // terminal, matching Herdr's space naming and worktree grouping semantics.
-  checkoutStatus(w) {
-    const ps = panes();
+  checkoutStatus(w, ps = panes()) {
     const folder = spaceFolder(w, ps);
     const tabs = new Set((w.tabs ?? []).map((tab) => tab.id));
     const branch =

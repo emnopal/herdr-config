@@ -1,7 +1,7 @@
 // Resource meter: a status-bar button with CPU and memory of everything in Herdr,
 // and, with props.view "popup", the per-space breakdown it opens.
 import { View, div, svg } from "gpui-kit";
-import { h_flex, v_flex } from "gpui-base";
+import { Button, h_flex, v_flex } from "gpui-base";
 import { spaces, terminals, theme, run, props, exec, shared, setShared, settings, window, openOverlay, closeOverlay } from "herdr";
 import { Meter } from "./measure.js";
 
@@ -88,6 +88,7 @@ export default class Resources extends View {
 
   renderButton() {
     const t = theme();
+    const compact = props()?.compact === true;
     const s = this.snap;
     this.viewport = globalThis.window?.viewport_size?.();
     const cl = s ? cpuLevel(s.total.cpu) : 0;
@@ -95,16 +96,18 @@ export default class Resources extends View {
     const tip = s
       ? `Herdr on this computer: CPU ${fmtCpu(s.total.cpu)} of ${this.cores} cores · ${fmtMem(s.total.rss)} of ${fmtMem(this.ram)} RAM`
       : "Measuring…";
-    return h_flex().size_full().justify_end().px(4).items_center().bg(t.chrome).border_t(1).border_color(t.border)
-      .child(h_flex().id("resources-button").h(20).px(7).gap(5).items_center().rounded(5)
+    return h_flex().size_full().justify_end().px(compact ? 0 : 4).items_center().bg(t.chrome).border_t(1).border_color(t.border)
+      .child(Button.new("resources-button").flex().h(22).px(compact ? 4 : 7).gap(compact ? 4 : 5).items_center().rounded(5)
         .text_size(11.8).text_color(t.muted).whitespace_nowrap()
         .cursor_pointer().hover((st) => st.bg(t.hover))
+        .active((st) => st.bg(t.selected)).focus((st) => st.border_1().border_color(t.accent))
+        .accessibility_label(`Resource usage. ${tip}`)
         .tooltip(tip)
         .on_mouse_move((e) => { this.anchor = e.bounds; })
         .on_mouse_down("left", (e) => { this.anchor = e.bounds ?? this.anchor; })
         .on_click(() => this.open())
         .child(icon("activity").text_color(levelColor(t, Math.max(cl, ml), t.muted)))
-        .when(!s, (el) => el.child("—"))
+        .when(!s, (el) => el.child("…"))
         .when(Boolean(s), (el) => el
           .child(div().text_color(levelColor(t, cl, t.muted)).child(`CPU ${fmtCpu(s.total.cpu)}`))
           .child(div().text_color(t.dim).child("·"))

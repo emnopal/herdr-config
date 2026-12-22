@@ -200,8 +200,8 @@ export default class Automations extends View {
     const t = theme();
     const body = this.view.kind === "form" && this.form ? this.renderForm(t, cx)
       : this.view.kind === "detail" ? this.renderDetail(t, cx) : this.renderList(t, cx);
-    return v_flex().id("automations").size_full().min_h(0).rounded(10).overflow_hidden().bg(t.background)
-      .border_1().border_color(t.border).text_color(t.foreground).text_size(13).track_focus(this.handle)
+    return v_flex().id("automations").size_full().min_h(0).rounded(10).overflow_hidden().bg(t.popover)
+      .border_1().border_color(t.border).shadow_lg().text_color(t.foreground).text_size(13).track_focus(this.handle)
       .child(this.header(t, cx))
       .when(Boolean(this.list && !this.list.scheduler), (el) => el.child(this.banner(t, cx)))
       .when(Boolean(this.error || this.note), (el) => el.child(div().px(14).py(6).text_size(12).text_color(t.ansi1).child(this.error || this.note)))
@@ -305,7 +305,7 @@ export default class Automations extends View {
     const a = this.list?.automations.find((x) => x.name === this.view.name);
     if (!a) return div().p(14).text_color(t.dim).child("This automation is gone.");
     const runs = this.runs.filter((r) => r.automation === a.name && r.status !== "scheduled").slice(0, 30);
-    const kv = (k, v) => h_flex().gap(8).text_size(12).child(div().w(78).flex_none().text_color(t.dim).child(k)).child(div().flex_1().min_w(0).truncate().child(v || "—"));
+    const kv = (k, v) => h_flex().gap(8).text_size(12).child(div().w(78).flex_none().text_color(t.dim).child(k)).child(div().flex_1().min_w(0).truncate().child(v || "--"));
     const deleting = this.deleting === a.name;
     return v_flex().p(14).gap(10)
       .child(h_flex().gap(8).items_center().child(this.dot(a, t)).child(div().flex_1().min_w(0).truncate().text_size(15).font_semibold().child(a.name)))

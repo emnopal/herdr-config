@@ -57,3 +57,26 @@ test("antigravity usage-limits provider parses agy /usage JSON and skips idle 3p
     { id: "gemini-weekly", short: "wk", long: "Weekly", percent: 8 },
   ]);
 });
+
+test("usage-limits view uses -- instead of em dashes on expired windows", async () => {
+  const { segmentView, cardModel } = await import("../mods/usage-limits/lib/view.js");
+  const seg = segmentView({ id: "5h", short: "5h", long: "5-hour", percent: 40, resetsAt: 100 }, 200);
+  assert.equal(seg.text, "--");
+  assert.equal(seg.compact, "--");
+  const card = cardModel(
+    { claude: { installed: true, report: { status: "ok", plan: "pro", observedAt: 195, windows: [{ id: "5h", short: "5h", long: "5-hour", percent: 40, resetsAt: 100 }] } } },
+    200,
+    [{ id: "claude", name: "Claude", icon: "icons/claude.png" }],
+  );
+  assert.equal(card.groups[0].rows[0].percent, "--");
+  assert.ok(!JSON.stringify(card).includes("\u2014"));
+});
+
+test("usage strip formats quota and reset as percentage and hours:minutes", async () => {
+  const { segmentView } = await import("../mods/usage-limits/lib/view.js");
+  const window = { short: "5h", percent: 7, resetsAt: 230 * 60 };
+  assert.equal(segmentView(window, 0).compact, "7% · 3:50");
+  assert.equal(segmentView(window, 229 * 60, true).compact, "93% · 0:01");
+  assert.equal(segmentView({ ...window, short: "wk" }, -24 * 3600).compact, "7% · 27:50");
+  assert.equal(segmentView({ ...window, resetsAt: null }, 0).compact, "7%");
+});

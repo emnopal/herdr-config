@@ -10,9 +10,20 @@
     {
       "id": "body",
       "type": "row",
+      "resizable": false,
       "children": [
         {
-          "id": "sidebar",
+          "id": "workspace",
+          "type": "row",
+          "resizable": true,
+          "divider": {
+            "width": 1,
+            "color": "border",
+            "hover": "accent"
+          },
+          "children": [
+            {
+              "id": "sidebar",
           "type": "column",
           "children": [
             {
@@ -25,53 +36,6 @@
                 "px": 46
               },
               "window_drag": true
-            },
-            {
-              "id": "sidebar-nav",
-              "type": "block",
-              "content": {
-                "mod": "sidebar-nav",
-                "props": {
-                  "issuesPanel": true,
-                  "gitTools": true
-                }
-              },
-              "size": {
-                "px": 132
-              }
-            },
-            {
-              "id": "sidebar-insights",
-              "type": "block",
-              "size": {
-                "px": 32
-              },
-              "padding": [
-                0,
-                8
-              ],
-              "background": "chrome",
-              "content": {
-                "mod": "insights",
-                "props": {
-                  "mode": "toolbar"
-                }
-              }
-            },
-            {
-              "id": "sidebar-api",
-              "type": "block",
-              "size": {
-                "px": 34
-              },
-              "content": {
-                "mod": "sidebar-nav",
-                "props": {
-                  "links": [
-                    "api-client"
-                  ]
-                }
-              }
             },
             {
               "id": "sidebar-lists",
@@ -104,19 +68,6 @@
                   "hidden": true
                 }
               ]
-            },
-            {
-              "id": "sidebar-footer",
-              "type": "block",
-              "content": {
-                "mod": "orca-sidebar",
-                "props": {
-                  "view": "footer"
-                }
-              },
-              "size": {
-                "px": 69
-              }
             }
           ],
           "size": {
@@ -146,24 +97,10 @@
                       "hideExcalidraw": true,
                       "gitControlsOnly": true,
                       "betterPanels": true,
-                      "editorMode": true
+                      "editorMode": true,
+                      "hidePanelTools": true
                     }
                   }
-                },
-                {
-                  "id": "panel-toggle",
-                  "type": "block",
-                  "content": {
-                    "mod": "orca-sidebar",
-                    "props": {
-                      "view": "panel-toggle",
-                      "target": "panel"
-                    }
-                  },
-                  "size": {
-                    "px": 36
-                  },
-                  "window_drag": true
                 }
               ],
               "size": {
@@ -284,13 +221,24 @@
           ],
           "resizable": false
         }
-      ],
-      "resizable": true,
-      "divider": {
-        "width": 1,
-        "color": "border",
-        "hover": "accent"
-      }
+          ]
+        },
+        {
+          "id": "panel-rail",
+          "type": "block",
+          "size": {
+            "px": 46
+          },
+          "background": "chrome",
+          "content": {
+            "mod": "orca-sidebar",
+            "props": {
+              "view": "panel-rail",
+              "target": "panel"
+            }
+          }
+        }
+      ]
     },
     {
       "id": "status-row",
@@ -317,7 +265,7 @@
           "content": {
             "mod": "my-status",
             "props": {
-              "part": "commands"
+              "part": "branch"
             }
           },
           "size": {
@@ -328,20 +276,26 @@
           "id": "resources",
           "type": "block",
           "content": {
-            "mod": "resources"
+            "mod": "resources",
+            "props": {
+              "compact": true
+            }
           },
           "size": {
-            "px": 150
+            "px": 140
           }
         },
         {
           "id": "live-ports",
           "type": "block",
           "content": {
-            "mod": "live-ports"
+            "mod": "live-ports",
+            "props": {
+              "compact": true
+            }
           },
           "size": {
-            "px": 64
+            "px": 48
           }
         },
         {
@@ -350,11 +304,12 @@
           "content": {
             "mod": "my-status",
             "props": {
-              "part": "machine"
+              "part": "machine",
+              "compact": true
             }
           },
           "size": {
-            "px": 120
+            "px": 105
           }
         }
       ],

@@ -1,5 +1,5 @@
 import { View, div, svg, image } from "gpui-kit";
-import { h_flex } from "gpui-base";
+import { Button, h_flex } from "gpui-base";
 import { spaces, panes, run, openOverlay, theme, window, shared, setShared, layout, settings, exec, focused, nextCommand, props } from "herdr";
 
 const writeShared = (k, v) => { if (typeof setShared === "function") setShared(k, v); };
@@ -129,6 +129,30 @@ export default class Tabs extends View {
   openQuickFiles() {
     writeShared("better-search.mode", { prefix: "/", at: Date.now() });
     run("mod.open", { name: "better-search" });
+  }
+
+  openInsights() {
+    const active = spaces().find((s) => s.active);
+    const tabIds = new Set(active?.tabs?.map((t) => t.id) ?? []);
+    const open = panes().find((p) => p.mod === "insights" && tabIds.has(p.tab));
+    if (open) {
+      const zoomed = panes().find((p) => p.tab === open.tab && p.zoomed);
+      if (zoomed && zoomed.pane !== open.pane) run("pane.zoom", { pane: zoomed.pane });
+      return run("pane.focus", { pane: open.pane });
+    }
+    const existing = active?.tabs?.find((t) => t.name === "Insights");
+    if (existing) return run("tab.select", { id: existing.id });
+    run("tab.new", { name: "Insights", mod: "insights" });
+  }
+
+  openApiClient() {
+    const space = spaces().find((s) => s.active);
+    const tabIds = new Set(space?.tabs?.map((t) => t.id) ?? []);
+    const open = panes().find((p) => p.mod === "api-client" && tabIds.has(p.tab));
+    if (open) return run("pane.focus", { pane: open.pane });
+    const existing = space?.tabs?.find((t) => t.name === "API Client");
+    if (existing) return run("tab.select", { id: existing.id });
+    run("tab.new", { name: "API Client", mod: "api-client", props: { folder: focused()?.cwd || space?.folder, on: space?.machine } });
   }
 
   splitActiveRight() {
@@ -275,15 +299,27 @@ export default class Tabs extends View {
         .tooltip(sidebar.hidden ? "Show sidebar" : "Hide sidebar").accessibility_label("Toggle left sidebar")))
       .child(h_flex().id("tab-scroll").flex_1().min_w(0).h_full().items_center().gap(3).overflow_x_scrollbar().children(shown.map(item)))
       .child(button("tab-new", "+", () => openOverlay({ mod: "my-new-menu", kind: "popup", width: 250, height: 543 })).tooltip("New tab (⌘T)").accessibility_label("New tab"))
-      .child(h_flex().id("panel-tools").h(30).p(2).gap(2).flex_none().items_center().rounded(7)
+      .when(editorMode || Boolean(props()?.workspaceTools), el => el
+        .child(button("tab-insights", svg("mods/insights/insights.svg").size(14), () => this.openInsights())
+          .tooltip("Insights").accessibility_label("Insights"))
+        .child(button("tab-api-client", svg("mods/sidebar-nav/api.svg").size(14), () => this.openApiClient())
+          .tooltip("API Client").accessibility_label("API Client")))
+      .when(!props()?.hidePanelTools, el => el.child(h_flex().id("panel-tools").h(30).p(2).gap(2).flex_none().items_center().rounded(7)
         .border(1).border_color(t.border)
-        .when(enabled.includes("files"), el => el.child(panelButton("files", "Files", "mods/files/file.svg", editorMode ? "Explorer (⌘⇧E)" : null)))
-        .when(enabled.includes("project-search"), el => el.child(panelButton("project-search", "Search", "mods/file-editor/search.svg", "Search in project (⌘⇧F)")))
-        .when(enabled.includes("changes"), el => el.child(panelButton("changes", "Changes", "mods/changes/changes.svg")))
-        .when(enabled.includes("graph"), el => el.child(panelButton("graph", "Git Graph", "mods/sidebar-git-graph/icons/graph.svg")))
-        .when(enabled.includes("git-controls"), el => el.child(panelButton("git-controls", editorMode ? "Git" : "Git Controls", "mods/git/icons/graph.svg", editorMode ? "Git Controls (⌃⇧G)" : null))))
+        .when(enabled.includes("files"), p => p.child(panelButton("files", "Files", "mods/files/file.svg", editorMode ? "Explorer (⌘⇧E)" : null)))
+        .when(enabled.includes("project-search"), p => p.child(panelButton("project-search", "Search", "mods/file-editor/search.svg", "Search in project (⌘⇧F)")))
+        .when(enabled.includes("changes"), p => p.child(panelButton("changes", "Changes", "mods/changes/changes.svg")))
+        .when(enabled.includes("graph"), p => p.child(panelButton("graph", "Git Graph", "mods/sidebar-git-graph/icons/graph.svg")))
+        .when(enabled.includes("git-controls"), p => p.child(panelButton("git-controls", editorMode ? "Git" : "Git Controls", "mods/git/icons/graph.svg", editorMode ? "Git Controls (⌃⇧G)" : null)))))
       .when(Boolean(props()?.betterPanels), el => el.child(button("better-search", svg("mods/my-tabs/search.svg").size(14), () => editorMode ? this.openQuickFiles() : run("mod.open", { name: "better-search" }))
         .tooltip(editorMode ? "Quick Open files (⌘P) · Everything (⌘⌥P)" : "Search tabs, agents, files and commands (⌘⌥P)").accessibility_label("Quick Open")))
+      .when(editorMode, el => el.child(Button.new("command-palette")
+        .size(26).flex_none().flex().items_center().justify_center().rounded(6).cursor_pointer()
+        .tooltip("Command palette").accessibility_label("Command palette")
+        .text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground))
+        .active(s => s.bg(t.selected)).focus(s => s.border_1().border_color(t.accent))
+        .on_mouse_down("left", stop).on_click(() => run("app.palette"))
+        .child(svg("mods/my-tabs/command.svg").size(14))))
       .when(!props()?.hideExcalidraw, el => el.child(h_flex().id("excalidraw").h(26).px(8).gap(5).flex_none().items_center().rounded(6).text_size(12).text_color(t.muted)
         .hover(s => s.bg(t.hover).text_color(t.foreground)).tooltip("Open a drawing (⌘⇧E)").on_mouse_down("left", stop)
         .on_click(() => run("mod.open", { name: "excalidraw" }))

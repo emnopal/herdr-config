@@ -67,9 +67,14 @@ export default class WorkspaceStatus extends View {
   render(cx) {
     const t = theme();
     const space = spaces().find(s => s.active);
-    const label = (icon, text) => h_flex().gap(6).items_center().child(svg(`mods/workspace-chrome/${icon}.svg`).size(13)).child(text);
-    // part "machine": the machine only (right end); "commands": branch, PR and palette hint
+    // "branch" keeps the Git status when the toolbar owns the palette.
     const part = props()?.part;
+    const compact = part === "branch" || props()?.compact === true;
+    const label = (icon, text) => h_flex().min_w(0).gap(compact ? 4 : 6).items_center()
+      .child(svg(`mods/workspace-chrome/${icon}.svg`).size(13).flex_none())
+      .child(div().min_w(0).truncate().child(text));
+    const machine = space?.machine ?? "This computer";
+    const machineIcon = space?.machine ? "server" : "monitor";
     let pr = null;
     if (part !== "machine") {
       const tg = this.target();
@@ -77,12 +82,12 @@ export default class WorkspaceStatus extends View {
       this.key = tg?.key ?? null;
       pr = tg ? this.prs[tg.key] : null;
     }
-    return h_flex().size_full().px(14).gap(16).items_center().bg(t.chrome).border_t(1).border_color(t.border).text_size(11.8).text_color(t.muted)
-      .when(part !== "commands", el => el.child(label(space?.machine ? "server" : "monitor", space?.machine ?? "This computer")))
+    return h_flex().size_full().px(compact ? 4 : 14).gap(compact ? 6 : 16).items_center().bg(t.chrome).border_t(1).border_color(t.border).text_size(11.8).text_color(t.muted)
+      .when(part !== "commands" && part !== "branch", el => el.child(label(machineIcon, machine).id("status-machine").tooltip(machine)))
       .when(part !== "machine", el => el
         .child(div().flex_1())
-        .when(Boolean(space?.branch), el => el.child(label("branch", space.branch)))
-        .child(h_flex().gap(10).items_center().children(this.prIcons(pr, t)))
-        .child(div().id("palette").text_color(t.dim).on_click(() => run("app.palette")).child(this.hint(t))));
+        .when(Boolean(space?.branch), el => el.child(label("branch", space.branch).id("status-branch").tooltip(space.branch)))
+        .when(Boolean(pr), el => el.child(h_flex().gap(compact ? 5 : 10).items_center().children(this.prIcons(pr, t))))
+        .when(part !== "branch", el => el.child(div().id("palette").text_color(t.dim).on_click(() => run("app.palette")).child(this.hint(t)))));
   }
 }

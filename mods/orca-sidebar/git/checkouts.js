@@ -44,6 +44,7 @@ export async function readCheckout(cwd, on) {
     branch: null,
     ahead: 0,
     behind: 0,
+    changes: 0,
     repo: JSON.stringify([on, repo]),
     linked: repo !== `${top.stdout.trim()}/.git`,
   };
@@ -53,6 +54,8 @@ export async function readCheckout(cwd, on) {
       const [ahead, behind] = line.slice(12).split(" ");
       info.ahead = Math.abs(parseInt(ahead, 10)) || 0;
       info.behind = Math.abs(parseInt(behind, 10)) || 0;
+    } else if (line && !line.startsWith("# ") && !line.startsWith("! ")) {
+      info.changes += 1;
     }
   }
   return info;

@@ -6,11 +6,12 @@ import { Spaces } from "./views/spaces.js";
 import { Agents } from "./views/agents.js";
 import { Footer } from "./views/footer.js";
 import { PanelToggle } from "./views/panel-toggle.js";
+import { PanelRail } from "./views/panel-rail.js";
 import { Card } from "./views/card.js";
 import { Groups } from "./views/groups.js";
 import { Note } from "./views/notes.js";
 
-const PARTS = { agents: Agents, footer: Footer, "panel-toggle": PanelToggle, card: Card, groups: Groups, note: Note };
+const PARTS = { agents: Agents, footer: Footer, "panel-toggle": PanelToggle, "panel-rail": PanelRail, card: Card, groups: Groups, note: Note };
 
 export default class BetterSidebar extends View {
   init(given, cx) {

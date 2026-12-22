@@ -27,7 +27,7 @@
     "cmd-\\": "my-tabs.split-right",
     "cmd-n": "mod.open:new-worktree",
     "cmd-shift-n": "mod.open:new-project",
-    "cmd-shift-a": "layout.toggle:agents",
+    "cmd-shift-a": "orca-sidebar.toggle-agents",
     "cmd-shift-b": "orca-sidebar.toggle-panel",
     "cmd-alt-]": "orca-sidebar.next-space",
     "cmd-alt-[": "orca-sidebar.prev-space",

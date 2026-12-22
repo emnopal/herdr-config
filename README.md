@@ -66,7 +66,7 @@ Files now uses Better Files; the Search icon opens Better Search (also Cmd+Alt+P
 
 ## Orca Code (VS Code / Zed mode)
 
-`orca-code` keeps Spaces and Agents pinned in a resizable left sidebar, runs a flush full-bleed editor and terminal center workspace with terminal `Cmd+Click` file-to-editor jumping (including `:line:column` coordinates), and docks resizable **Files** (Explorer with inline filter + New File / New Folder), **Search** (full-height project ripgrep search and replace), and **Git** panels on the right.
+`orca-code` keeps Spaces and Agents pinned in a resizable left sidebar, runs a flush full-bleed editor and terminal center workspace with Insights and API Client launchers beside `+` in the tab bar and terminal `Cmd+Click` file-to-editor jumping (including `:line:column` coordinates), places Detailed Git Graph beside Sync inside Git Controls, and docks resizable **Files** (Explorer with inline filter + New File / New Folder), **Search** (full-height project ripgrep search and replace), **Git**, **Pull Requests**, and **Issues** panels plus bottom utilities (**Automations**, **Agents**, **Add machine**, **Mod settings**, **Settings**) on a far-right vertical activity rail.
 
 | Shortcut | Action |
 | --- | --- |

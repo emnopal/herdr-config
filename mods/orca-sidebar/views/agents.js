@@ -17,6 +17,8 @@ import {
   setAgentOrder,
   window,
   layout,
+  props,
+  closeOverlay,
 } from "herdr";
 import { findNode, hasSpacesView } from "./find-node.js";
 import { TEXT, Icon, IconButton, GroupHeader, Menu, MenuLabel, MenuOption } from "./ui.js";
@@ -314,6 +316,7 @@ export class Agents {
     const pane = this.paneOf?.get(addr);
     if (pane) run("pane.focus", { pane });
     else run("terminal.peek", { terminal: addr });
+    if (props()?.overlay) closeOverlay(props().overlay);
   }
 
   // Live sub-agents of `addr`, depth first, each with the tree lines in front of it.
@@ -376,7 +379,8 @@ export class Agents {
 
   render() {
     const t = theme();
-    const view = this.readView();
+    const isPopup = Boolean(props()?.popup);
+    const view = this.readView(isPopup);
     // A spaces list in the layout owns agent order (views/spaces.js).
     if (!hasSpacesView(layout())) setAgentOrder(view.list.map((a) => a.address));
     const rows = view.collapsed
@@ -386,9 +390,9 @@ export class Agents {
     return v_flex()
       .size_full()
       .min_h(0)
-      .bg(t.chrome)
-      .border_t(1)
-      .border_color(t.border)
+      .bg(isPopup ? t.popover : t.chrome)
+      .when(isPopup, (el) => el.rounded(10).border(1).border_color(t.border).shadow_lg().overflow_hidden())
+      .when(!isPopup, (el) => el.border_t(1).border_color(t.border))
       .text_size(TEXT.body)
       .when(!view.collapsed, (el) => el.child(this.heading(view.sort, t)))
       .when(view.list.length === 0 && !view.collapsed, (el) => el.child(this.emptyMessage(t)))
@@ -398,6 +402,7 @@ export class Agents {
           .flex_1()
           .min_h(0)
           .px(view.collapsed ? 0 : 8)
+          .pb(isPopup ? 8 : 0)
           .overflow_y_scrollbar()
           .mode("always")
           .children(rows),
@@ -408,7 +413,7 @@ export class Agents {
   // ── What to show ──────────────────────────────────────────────────────────
 
   // Everything one render needs: the agents in order, in their groups.
-  readView() {
+  readView(forceExpanded = false) {
     const sort = sortOf();
     const all = terminals();
     const now = Date.now();
@@ -420,7 +425,8 @@ export class Agents {
     this.prunePins(all);
     // A sub-agent with a pane shows nested under its listed parent, not twice. The rail has no nesting.
     const parentOf = new Map(all.map((k) => [k.address, k.parent]));
-    const unordered = narrow()
+    const isCollapsed = !forceExpanded && narrow();
+    const unordered = isCollapsed
       ? listedAgents
       : listedAgents.filter((a) => this.pins.includes(a.address) || !this.listed.has(parentOf.get(a.address)));
 
@@ -439,7 +445,7 @@ export class Agents {
       all,
       now,
       byPriority,
-      collapsed: narrow(),
+      collapsed: isCollapsed,
       shown: focused()?.agent,
       list,
       label,
@@ -569,7 +575,10 @@ export class Agents {
       .items_center()
       .gap(4)
       .hover((s) => s.bg(t.hover))
-      .on_click(() => run("pane.focus", { pane: a.pane }))
+      .on_click(() => {
+        run("pane.focus", { pane: a.pane });
+        if (props()?.overlay) closeOverlay(props().overlay);
+      })
       .child(
         div()
           .flex_1()
@@ -611,7 +620,10 @@ export class Agents {
         else if (hovered) this.hovered = null;
         cx.notify();
       })
-      .on_click(() => run("pane.focus", { pane: a.pane }))
+      .on_click(() => {
+        run("pane.focus", { pane: a.pane });
+        if (props()?.overlay) closeOverlay(props().overlay);
+      })
       .when(Boolean(pic), (el) => el.child(this.agentIcon(a, pic, subs)))
       .child(this.agentName(a, view, t))
       .when(Boolean(machine), (el) =>

@@ -10,7 +10,7 @@ function element() {
     if (key in target) return target[key];
     return (...args) => {
       if (key === "when") { if (args[0]) args[1](proxy); }
-      else if (key === "child") node.items.push(args[0]);
+      else if (key === "child" || key === "trigger" || key === "content") node.items.push(args[0]);
       else if (key === "children") node.items.push(...args[0]);
       else if (key.startsWith("on_")) { if (args.length > 1 && typeof args[0] === "string") node.handlers[`${key}:${args[0]}`] = args.at(-1); node.handlers[key] ??= args.at(-1); }
       else if (key === "id") node.key = args[0];
@@ -35,6 +35,7 @@ const overlays = [];
 const env = {
   props: () => ({ hideExcalidraw, gitGraph, betterPanels, gitControlsOnly, editorMode }),
   View: class {}, div: element, v_flex: element, h_flex: element, svg: element, image: element,
+  Button: { new: (id) => element().id(id) },
   theme: () => new Proxy({}, { get: () => "#000" }), settings: () => ({ zoom: 1 }), window: () => ({ platform: "macos" }),
   layout: () => ({ id: "root", children: [sidebar, { id: "panel", hidden: true, children: [{ id: "panel-body", children: [{ id: "files" }, { id: "project-search" }, { id: "changes" }, { id: "graph" }, { id: "pull-requests" }, { id: "linear-issues" }, { id: "git-controls" }] }] }] }), shared: (k) => state[k],
   setShared: (k, v) => { state[k] = v; },
@@ -92,6 +93,12 @@ for (const child of ["git-controls"]) {
 calls.length = 0;
 find(tabs.render(), "better-search").handlers.on_click();
 assert.deepEqual(calls, [["mod.open", { name: "better-search" }]]);
+assert.equal(find(tabs.render(), "command-palette"), null);
+editorMode = true;
+calls.length = 0;
+find(tabs.render(), "command-palette").handlers.on_click();
+assert.deepEqual(calls, [["app.palette", {}]]);
+editorMode = false;
 assert.equal(find(tabs.render(), "panel-pull-requests"), null);
 assert.equal(find(tabs.render(), "panel-linear-issues"), null);
 gitControlsOnly = true;
@@ -144,4 +151,199 @@ find(tabs.render(), "close-t1").handlers.on_click({}, { stop_propagation() {} })
 assert.equal(calls.length, 0);
 assert.equal(overlays.length, 1);
 delete state["file-editor.dirtyFiles"];
-console.log("my-tabs and sidebar navigation: ok");
+
+// Orca Code hides top-bar panel pills when panel-rail owns them, and places Insights and API Client beside +.
+let hidePanelTools = true;
+env.props = () => ({ hideExcalidraw, gitGraph, betterPanels, gitControlsOnly, editorMode, hidePanelTools });
+assert.equal(find(tabs.render(), "panel-tools"), null, "hidePanelTools removes top-bar panel pill group");
+assert.ok(find(tabs.render(), "better-search"), "Quick Open button stays in tab bar");
+calls.length = 0;
+find(tabs.render(), "tab-insights").handlers.on_click();
+assert.deepEqual(calls, [["tab.new", { name: "Insights", mod: "insights" }]]);
+calls.length = 0;
+find(tabs.render(), "tab-api-client").handlers.on_click();
+assert.deepEqual(calls, [["tab.new", { name: "API Client", mod: "api-client", props: { folder: "/repo" } }]]);
+
+// Far-right PanelRail: Files, Search, Git, Pull Requests, Issues + bottom collapse toggle + badges + keyboard.
+let panelState = {
+  id: "panel",
+  hidden: false,
+  children: [{
+    id: "panel-body",
+    active: "files",
+    children: [
+      { id: "files" },
+      { id: "project-search" },
+      { id: "git-controls" },
+      { id: "changes" },
+      { id: "pull-requests" },
+      { id: "linear-issues" },
+    ],
+  }],
+};
+let agentsState = { id: "agents", hidden: true };
+let agentSummary = { count: 1, blocked: 0 };
+let updateReady = false;
+env.layout = () => ({ id: "root", children: [sidebar, agentsState, panelState] });
+env.props = () => ({ view: "panel-rail", target: "panel" });
+env.updates = () => ({ app: { ready: updateReady } });
+const findNodeSrc = fs.readFileSync(path.join(__dirname, "../orca-sidebar/views/find-node.js"), "utf8")
+  .replace(/^export /gm, "");
+const railSrc = fs.readFileSync(path.join(__dirname, "../orca-sidebar/views/panel-rail.js"), "utf8")
+  .replace(/^import .*;\r?\n/gm, "")
+  .replace("export class PanelRail", "globalThis.PanelRail = class PanelRail");
+const cardsSrc = fs.readFileSync(path.join(__dirname, "../orca-sidebar/views/rail-cards.js"), "utf8")
+  .replace(/^import .*;\r?\n/gm, "")
+  .replace("export class RailCards", "globalThis.RailCards = class RailCards");
+const railContext = vm.createContext({
+  ...env,
+  Popover: { new: (id) => element().id(id) },
+  checking: () => true,
+  hc: async () => ({ code: 0, stdout: '{"machines":[]}' }),
+  home: () => "/Users/m",
+  readTextFile: async () => "",
+  terminals: () => [],
+  RANK: { blocked: 4, done: 3, working: 2, idle: 1 },
+  duration: () => "2m",
+  icon: () => null,
+  stepSpace() {},
+  stepAgent() {},
+  readAgents: () => ({ all: [], status: new Map(), paneOf: new Map(), bySpace: new Map([["sp1", [{ pane: "p2", status: "blocked", address: "t2", space_name: "herdr-config" }]]]) }),
+  tally: () => agentSummary,
+  subTree: () => [],
+  allSpaceIds: () => ["sp1"],
+  kidStatus: () => "idle",
+});
+vm.runInContext(findNodeSrc, railContext);
+vm.runInContext(cardsSrc, railContext);
+vm.runInContext(railSrc, railContext);
+
+const focusedHandles = { current: null };
+const rail = new railContext.PanelRail();
+rail.init({}, {
+  spawn() {},
+  focus_handle() {
+    const h = {
+      focus() { focusedHandles.current = h; },
+      is_focused() { return focusedHandles.current === h; },
+    };
+    return h;
+  },
+});
+
+state["file-editor.dirtyFiles"] = ["/repo/main.ts"];
+state["orca-sidebar.space-badges"] = { sp1: { changes: 4, prs: 2, issues: 0 } };
+let railTree = rail.render();
+assert.ok(find(railTree, "rail-files"));
+assert.ok(find(railTree, "rail-project-search"));
+assert.ok(find(railTree, "rail-git-controls"));
+assert.equal(find(railTree, "rail-changes"), null, "changes omitted when git-controls exists");
+assert.ok(find(railTree, "rail-pull-requests"));
+assert.ok(find(railTree, "rail-linear-issues"));
+assert.ok(find(railTree, "rail-panel-collapse"));
+
+// Live counts render only when > 0.
+assert.equal(find(railTree, "rail-badge-files").items[0], "1");
+assert.equal(find(railTree, "rail-badge-git-controls").items[0], "4");
+assert.equal(find(railTree, "rail-badge-pull-requests").items[0], "2");
+assert.equal(find(railTree, "rail-badge-linear-issues"), null);
+
+// Clicking active destination collapses panel; clicking another destination selects and opens it.
+calls.length = 0;
+find(railTree, "rail-files").handlers.on_click({}, { stop_propagation() {} });
+assert.deepEqual(calls, [["layout.hide", { id: "panel" }]]);
+
+panelState.hidden = true;
+calls.length = 0;
+find(rail.render(), "rail-project-search").handlers.on_click({}, { stop_propagation() {} });
+assert.deepEqual(calls, [
+  ["layout.select", { stack: "panel-body", child: "project-search" }],
+  ["layout.show", { id: "panel" }],
+]);
+assert.ok(state["file-editor.focusSearch"]?.at > 0);
+
+// Keyboard navigation: ArrowDown moves focus, Enter activates, Escape hides open panel.
+panelState.hidden = false;
+panelState.children[0].active = "files";
+railTree = rail.render();
+find(railTree, "rail-files").handlers.on_key_down({ key: "ArrowDown" }, { stop_propagation() {} });
+assert.equal(rail.focusHandles["project-search"].is_focused(), true);
+calls.length = 0;
+find(rail.render(), "rail-pull-requests").handlers.on_key_down({ key: "Enter" }, { stop_propagation() {} });
+assert.deepEqual(calls, [["layout.select", { stack: "panel-body", child: "pull-requests" }]]);
+calls.length = 0;
+find(rail.render(), "rail-pull-requests").handlers.on_key_down({ key: "Escape" }, { stop_propagation() {} });
+assert.deepEqual(calls, [["layout.hide", { id: "panel" }]]);
+
+// Only one rail popover is open at a time. The full view opens from inside it.
+for (const [id, action, mod] of [
+  ["automations", "hc-auto-new", "automations"],
+  ["agents-toggle", "hc-agents-open", "orca-sidebar"],
+  ["machine-add", "hc-mach-custom", "machine-add"],
+]) {
+  const popover = () => find(rail.render(), `rail-card-${id}`);
+  assert.equal(popover().style.open, false);
+  assert.equal(popover().style.anchor, "right_center");
+  popover().handlers.on_open_change(true, { notify() {} });
+  assert.equal(popover().style.open, true);
+  overlays.length = 0;
+  find(popover(), action).handlers.on_click({}, { stop_propagation() {} });
+  assert.equal(popover().style.open, false);
+  assert.equal(overlays.length, 1);
+  assert.equal(overlays[0].mod, mod);
+  assert.equal(overlays[0].kind, "popup");
+}
+assert.equal(find(rail.render(), "rail-badge-agents-toggle").items[0], "1");
+
+agentSummary = { count: 2, blocked: 1 };
+calls.length = 0;
+find(rail.render(), "rail-badge-agents-toggle").handlers.on_click({}, { stop_propagation() {} });
+assert.deepEqual(calls, [["pane.focus", { pane: "p2" }]]);
+
+calls.length = 0;
+find(rail.render(), "rail-mod-settings").handlers.on_click({}, { stop_propagation() {} });
+assert.deepEqual(calls, [["mod.open", { name: "better-config" }]]);
+
+assert.equal(find(rail.render(), "rail-dot-settings"), null);
+updateReady = true;
+assert.ok(find(rail.render(), "rail-dot-settings"));
+calls.length = 0;
+find(rail.render(), "rail-settings").handlers.on_click({}, { stop_propagation() {} });
+assert.deepEqual(calls, [["app.settings", {}]]);
+
+// Bottom collapse button toggles panel container while preserving active stack child.
+calls.length = 0;
+find(rail.render(), "rail-panel-collapse").handlers.on_click({}, { stop_propagation() {} });
+assert.deepEqual(calls, [["layout.toggle", { id: "panel" }]]);
+
+// readCheckout counts modified, untracked, and conflicted porcelain-v2 lines without counting headers.
+const checkoutsSrc = fs.readFileSync(path.join(__dirname, "../orca-sidebar/git/checkouts.js"), "utf8")
+  .replace(/^import .*;\r?\n/gm, "")
+  .replace(/^export /gm, "");
+const checkoutCtx = vm.createContext({
+  exec: async (_bin, args) => {
+    if (args.includes("status")) {
+      return {
+        code: 0,
+        stdout: [
+          "# branch.oid abcdef",
+          "# branch.head main",
+          "# branch.ab +1 -0",
+          "1 .M N... 100644 100644 100644 aaa bbb src/a.js",
+          "2 R. N... 100644 100644 100644 aaa bbb R100 src/b.js\tsrc/old.js",
+          "u UU N... 100644 100644 100644 100644 aaa bbb ccc src/c.js",
+          "? src/new.js",
+          "",
+        ].join("\n"),
+      };
+    }
+    if (args.includes("--show-toplevel")) return { code: 0, stdout: "/repo\n" };
+    return { code: 0, stdout: "/repo/.git\n" };
+  },
+});
+vm.runInContext(checkoutsSrc + "\nglobalThis.readCheckout = readCheckout;", checkoutCtx);
+checkoutCtx.readCheckout("/repo", null).then((info) => {
+  assert.equal(info.branch, "main");
+  assert.equal(info.changes, 4);
+  console.log("my-tabs and sidebar navigation: ok");
+});
